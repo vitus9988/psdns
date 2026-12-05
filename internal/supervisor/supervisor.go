@@ -114,10 +114,16 @@ func (s *Supervisor) Start(mode Mode) error {
 		go func() {
 			defer wg.Done()
 			serr := serve() // blocks until Close/Shutdown or a bind failure
+			// Classify before taking mu: on Windows it queries the OS for the
+			// port's owner, which must not hold up Status/Stop.
+			var msg string
+			if serr != nil && !isClosed(serr) {
+				msg = classifyBindErr(kind, addr, serr)
+			}
 			s.mu.Lock()
 			l.Up = false
-			if serr != nil && !s.stopping && !isClosed(serr) {
-				l.Err = classifyBindErr(kind, addr, serr)
+			if msg != "" && !s.stopping {
+				l.Err = msg
 			}
 			s.mu.Unlock()
 		}()
@@ -142,10 +148,14 @@ func (s *Supervisor) Start(mode Mode) error {
 		go func() {
 			defer wg.Done()
 			serr := p.Serve(ln)
+			var msg string
+			if serr != nil && !isClosed(serr) {
+				msg = classifyBindErr(kind, ln.Addr().String(), serr) // outside mu, as above
+			}
 			s.mu.Lock()
 			l.Up = false
-			if serr != nil && !s.stopping && !isClosed(serr) {
-				l.Err = classifyBindErr(kind, l.Addr, serr)
+			if msg != "" && !s.stopping {
+				l.Err = msg
 			}
 			s.mu.Unlock()
 		}()
