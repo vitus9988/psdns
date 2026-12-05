@@ -6,6 +6,7 @@ package uiconfig
 import (
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -146,7 +147,9 @@ func (u Config) ToConfig() (config.Config, []string, error) {
 		return c, warns, fmt.Errorf("DoH 주소가 올바르지 않아요: %v", err)
 	}
 
-	if _, port, err := net.SplitHostPort(c.DNSListen); err == nil && port == "53" {
+	// Windows has no privileged-port rule, so :53 binds without admin there; the
+	// warning would only send Windows users chasing a non-problem.
+	if _, port, err := net.SplitHostPort(c.DNSListen); err == nil && port == "53" && runtime.GOOS != "windows" {
 		warns = append(warns, "DNS 주소가 53번 포트라, '시스템 DNS'나 '둘 다' 모드는 관리자 권한이 필요해요. 권한 없이 쓰려면 5353처럼 1024 이상 포트로 바꿔 주세요.")
 	}
 

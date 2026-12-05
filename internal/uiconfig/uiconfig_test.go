@@ -1,6 +1,7 @@
 package uiconfig
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -83,11 +84,19 @@ func TestToConfigSetSystemProxyRoundTrip(t *testing.T) {
 	}
 }
 
+// TestToConfigPort53Warns pins the :53 admin warning to the OSes where it is
+// true: Unix needs privilege for ports below 1024, Windows does not.
 func TestToConfigPort53Warns(t *testing.T) {
 	in := FromConfig(config.Default()) // DNSListen defaults to 127.0.0.1:53
 	_, warns, err := in.ToConfig()
 	if err != nil {
 		t.Fatalf("ToConfig: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		if len(warns) != 0 {
+			t.Fatalf("Windows has no privileged ports; unexpected warnings: %v", warns)
+		}
+		return
 	}
 	if len(warns) == 0 {
 		t.Fatal("expected a :53 privilege warning")
