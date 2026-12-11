@@ -472,3 +472,89 @@ func TestResolveReturnsCopyNotCachedSlice(t *testing.T) {
 		t.Fatalf("cache corrupted by caller mutation: %v", second)
 	}
 }
+
+func TestResolveDoHTimeoutLeavesRoomForFallback(t *testing.T) {
+	c, _ := mockDoH(t, answer{
+		a:     []dnsRR{{ip: "1.2.3.4", ttl: 60}},
+		delay: 2 * time.Second, // exceeds DoHTimeout
+	})
+	r := resolver.New(c)
+	r.DoHTimeout = 100 * time.Millisecond
+	r.Fallback = func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("10.0.0.55")}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ips, err := r.Resolve(ctx, "slow-doh.example.com")
+	if err != nil {
+		t.Fatalf("Resolve with DoHTimeout fallback: %v", err)
+	}
+	if len(ips) != 1 || ips[0].String() != "10.0.0.55" {
+		t.Fatalf("Resolve = %v, want fallback IP 10.0.0.55", ips)
+	}
+}
+
+func TestResolvePartialIPv4ServfailNotCachedAndUsesFallbackIPv4(t *testing.T) {
+	var aCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+		q := new(dns.Msg)
+		_ = q.Unpack(body)
+		resp := new(dns.Msg)
+		resp.SetReply(q)
+		if q.Question[0].Qtype == dns.TypeA {
+			atomic.AddInt32(&aCalls, 1)
+			resp.Rcode = dns.RcodeServerFailure
+		} else {
+			resp.Answer = append(resp.Answer, &dns.AAAA{
+				Hdr:  dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 300},
+				AAAA: net.ParseIP("2001:db8::9"),
+			})
+		}
+		packed, _ := resp.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(packed)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := doh.New(srv.URL+"/dns-query", "", 5*time.Second)
+	if err != nil {
+		t.Fatalf("doh.New: %v", err)
+	}
+	r := resolver.New(c)
+	r.Fallback = func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("198.51.100.9")}, nil
+	}
+
+	for i := 0; i < 2; i++ {
+		ips, err := r.Resolve(context.Background(), "a-servfail.example.com")
+		if err != nil {
+			t.Fatalf("Resolve#%d: %v", i, err)
+		}
+		if len(ips) < 2 || ips[0].String() != "198.51.100.9" {
+			t.Fatalf("Resolve#%d = %v, want fallback IPv4 prepended ahead of AAAA", i, ips)
+		}
+	}
+	// Because A failed, the result must NOT be cached — both lookups hit DoH.
+	if got := atomic.LoadInt32(&aCalls); got != 2 {
+		t.Fatalf("A query count = %d, want 2 (partial IPv4 error must not be cached)", got)
+	}
+}
+
+func TestResolveInvalidateEvictsCache(t *testing.T) {
+	c, reqCount := mockDoH(t, answer{a: []dnsRR{{ip: "1.2.3.4", ttl: 300}}})
+	r := resolver.New(c)
+
+	if _, err := r.Resolve(context.Background(), "evict.example.com"); err != nil {
+		t.Fatalf("first Resolve: %v", err)
+	}
+	first := atomic.LoadInt32(reqCount)
+	r.Invalidate("EVICT.EXAMPLE.COM")
+	if _, err := r.Resolve(context.Background(), "evict.example.com"); err != nil {
+		t.Fatalf("second Resolve: %v", err)
+	}
+	if got := atomic.LoadInt32(reqCount); got <= first {
+		t.Fatalf("Invalidate did not evict cache: reqCount stayed at %d", got)
+	}
+}

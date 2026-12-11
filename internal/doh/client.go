@@ -155,6 +155,7 @@ func (h *Hedged) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 		next      = 1
 		completed int
 		errs      []error
+		badResp   *dns.Msg
 		timer     *time.Timer
 	)
 	stopTimer := func() {
@@ -189,12 +190,18 @@ func (h *Hedged) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 		select {
 		case res := <-results:
 			completed++
-			if res.err == nil {
+			if res.err == nil && !isRetryableRcode(res.resp) {
 				stopTimer()
 				cancel()
 				return res.resp, nil
 			}
-			errs = append(errs, res.err)
+			if res.err != nil {
+				errs = append(errs, res.err)
+			} else if badResp == nil {
+				// Primary answered HTTP 200 with DNS SERVFAIL/REFUSED; keep it
+				// as a last resort while trying any remaining fallback upstreams.
+				badResp = res.resp
+			}
 			if ctx.Err() != nil {
 				stopTimer()
 				return nil, ctx.Err()
@@ -214,10 +221,20 @@ func (h *Hedged) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 		}
 	}
 	stopTimer()
+	if badResp != nil {
+		return badResp, nil
+	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
 	return nil, errors.New("doh: all upstreams failed without an error")
+}
+
+func isRetryableRcode(resp *dns.Msg) bool {
+	if resp == nil {
+		return false
+	}
+	return resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused
 }
 
 // Exchange sends a DNS query and returns the decoded response.

@@ -37,6 +37,10 @@ func WriteFirst(w io.Writer, data []byte, strategy config.FragStrategy, delay ti
 }
 
 func writeSplit(w io.Writer, data []byte, delay time.Duration) error {
+	if len(data) < 6 || data[0] != 0x16 {
+		_, err := w.Write(data)
+		return err
+	}
 	off, ok := sniSplitOffset(data)
 	if !ok || off <= 0 || off >= len(data) {
 		off = fallbackOffset(len(data))

@@ -97,12 +97,7 @@ func udpSize(req *dns.Msg) int {
 	return size
 }
 
-// ListenAndServe binds the UDP and TCP listeners and blocks until one of them
-// stops. Binding happens synchronously up front so a failure on either protocol
-// closes the socket already opened for the other — neither is left orphaned —
-// and the bind error is returned directly. Once both are serving, the first one
-// to exit triggers Shutdown of the other.
-func (s *Server) ListenAndServe() error {
+func (s *Server) bind() (string, error) {
 	// Already stopped: don't take the port at all. The post-bind check below is
 	// what makes this safe rather than merely likely (a Shutdown can still land
 	// between here and the bind), but skipping the bind outright keeps a stopped
@@ -111,17 +106,21 @@ func (s *Server) ListenAndServe() error {
 	stopped := s.closed
 	s.mu.Unlock()
 	if stopped {
-		return net.ErrClosed
+		return "", net.ErrClosed
 	}
 
 	pc, err := net.ListenPacket("udp", s.addr)
 	if err != nil {
-		return err
+		return "", err
 	}
-	ln, err := net.Listen("tcp", s.addr)
+	tcpAddr := s.addr
+	if _, port, splitErr := net.SplitHostPort(s.addr); splitErr == nil && port == "0" {
+		tcpAddr = pc.LocalAddr().String()
+	}
+	ln, err := net.Listen("tcp", tcpAddr)
 	if err != nil {
 		_ = pc.Close()
-		return err
+		return "", err
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -130,17 +129,48 @@ func (s *Server) ListenAndServe() error {
 		s.mu.Unlock()
 		_ = pc.Close()
 		_ = ln.Close()
-		return net.ErrClosed
+		return "", net.ErrClosed
 	}
 	s.pc, s.ln = pc, ln
 	s.udp.PacketConn = pc
 	s.tcp.Listener = ln
 	s.mu.Unlock()
+	return ln.Addr().String(), nil
+}
+
+// Start binds the UDP and TCP listeners synchronously and serves in the
+// background, returning the actual bound address (useful for :0 in tests and
+// for callers like the macOS privileged helper that must report bind success or
+// failure immediately). Call Shutdown to stop serving and release the sockets.
+func (s *Server) Start() (string, error) {
+	addr, err := s.bind()
+	if err != nil {
+		return "", err
+	}
+	go func() {
+		errCh := make(chan error, 2)
+		go func() { errCh <- s.udp.ActivateAndServe() }()
+		go func() { errCh <- s.tcp.ActivateAndServe() }()
+		<-errCh
+		_ = s.Shutdown()
+	}()
+	return addr, nil
+}
+
+// ListenAndServe binds the UDP and TCP listeners and blocks until one of them
+// stops. Binding happens synchronously up front so a failure on either protocol
+// closes the socket already opened for the other — neither is left orphaned —
+// and the bind error is returned directly. Once both are serving, the first one
+// to exit triggers Shutdown of the other.
+func (s *Server) ListenAndServe() error {
+	if _, err := s.bind(); err != nil {
+		return err
+	}
 
 	errCh := make(chan error, 2)
 	go func() { errCh <- s.udp.ActivateAndServe() }()
 	go func() { errCh <- s.tcp.ActivateAndServe() }()
-	err = <-errCh
+	err := <-errCh
 	_ = s.Shutdown()
 	return err
 }

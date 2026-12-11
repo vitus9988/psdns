@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/vitus9988/psdns/internal/config"
+	"github.com/vitus9988/psdns/internal/privhelper"
 	"github.com/vitus9988/psdns/internal/relaunch"
 	"github.com/vitus9988/psdns/internal/selfupdate"
 	"github.com/vitus9988/psdns/internal/supervisor"
@@ -48,6 +49,9 @@ const (
 	// MB and the user may be on a slow link — the old bound was the shared HTTP
 	// client's 15s, which could abort a legitimate multi-MB download mid-stream.
 	applyTimeout = 5 * time.Minute
+	// privAuthTimeout gives the user ample time to complete the macOS Touch ID
+	// or administrator password prompt when starting ModeRun/ModeResolve on :53.
+	privAuthTimeout = 2 * time.Minute
 )
 
 // Test seams: production code calls these package vars, which unit tests swap
@@ -55,19 +59,24 @@ const (
 // (sysproxy.*) or log.Fatal without a live Wails runtime context (wruntime.*),
 // so neither can run under `go test`. Defaults are the real implementations.
 var (
-	sysproxySupported     = sysproxy.Supported
-	sysproxyApply         = sysproxy.Apply
-	sysproxyRestore       = sysproxy.Restore
-	sysproxyDisable       = sysproxy.DisableApplied
-	sysproxyRecoverStale  = sysproxy.RecoverStale
-	sysproxyCurrent       = sysproxy.Current
-	sysproxyAlive         = sysproxy.Alive
-	wailsEventsEmit       = wruntime.EventsEmit
-	wailsWindowHide       = wruntime.WindowHide
-	wailsWindowShow       = wruntime.WindowShow
-	wailsWindowUnminimise = wruntime.WindowUnminimise
-	wailsShow             = wruntime.Show
-	wailsQuit             = wruntime.Quit
+	sysproxySupported      = sysproxy.Supported
+	sysproxyApply          = sysproxy.Apply
+	sysproxyApplyWithOps   = sysproxy.ApplyWithOps
+	sysproxyRestore        = sysproxy.Restore
+	sysproxyRestoreWithOps = sysproxy.RestoreWithOps
+	sysproxyDisable        = sysproxy.DisableApplied
+	sysproxyDisableWithOps = sysproxy.DisableWithOps
+	sysproxyRecoverStale   = sysproxy.RecoverStale
+	sysproxyCurrent        = sysproxy.Current
+	sysproxyAlive          = sysproxy.Alive
+	privhelperSupported    = privhelper.Supported
+	privhelperStart        = privhelper.Start
+	wailsEventsEmit        = wruntime.EventsEmit
+	wailsWindowHide        = wruntime.WindowHide
+	wailsWindowShow        = wruntime.WindowShow
+	wailsWindowUnminimise  = wruntime.WindowUnminimise
+	wailsShow              = wruntime.Show
+	wailsQuit              = wruntime.Quit
 )
 
 // App is the object bound to the Wails frontend.
@@ -101,6 +110,10 @@ type App struct {
 	// restore is a no-op unless we changed it. It is set before Apply touches the
 	// OS, so even a partial apply failure is still undone by this session's Stop.
 	sysproxyOn bool
+	// privSess is the active macOS root helper session for privileged DNS (:53)
+	// and elevated networksetup calls. Nil on Windows/Linux and in ModeProxy.
+	// Guarded by sysproxyMu so Start/Stop/Quit/Shutdown never interleave.
+	privSess privhelper.Session
 
 	// instanceLock is the held single-instance lock file (see instancelock.go);
 	// nil when the guard was skipped. secondInstance records that this process
@@ -194,16 +207,12 @@ func (a *App) shouldPreventClose() bool {
 // background goroutine cannot emit against it.
 func (a *App) Shutdown(ctx context.Context) {
 	a.cancelBackgroundCheck()
-	// Restore the OS proxy on every real exit (tray quit, window close, normal
-	// OnShutdown). A force-kill skips this; the next Startup's RecoverStale
-	// covers that — the two are a pair.
-	a.restoreSystemProxy()
+	// Restore the OS proxy, stop servers, and shut down any macOS privileged
+	// helper on every real exit (tray quit, window close, normal OnShutdown).
+	// A force-kill skips this; the helper's kqueue watchdog and the next
+	// Startup's RecoverStale cover that.
+	a.teardownServers()
 	a.stopTray()
-	if a.sup != nil {
-		if err := a.sup.Stop(); err != nil {
-			log.Printf("gui: server shutdown: %v", err)
-		}
-	}
 	a.releaseInstanceLock()
 	a.setRuntimeContext(nil)
 }
@@ -256,16 +265,109 @@ func (a *App) Start(mode string) (supervisor.State, error) {
 	if a.secondInstance.Load() {
 		return a.sup.Status(), errors.New("이미 다른 psdns 가 실행 중이에요. 그 창에서 켜 주세요.")
 	}
-	if err := a.sup.Start(supervisor.Mode(mode)); err != nil {
+	m := supervisor.Mode(mode)
+	if !m.Valid() {
+		return a.sup.Status(), friendlyStartErr(supervisor.ErrInvalidMode)
+	}
+	if a.sup.Status().Running {
+		return a.sup.Status(), friendlyStartErr(supervisor.ErrAlreadyRunning)
+	}
+
+	// On macOS, binding a privileged DNS port (<1024, e.g. :53) requires root.
+	// Prompt once BEFORE starting servers so the single helper session serves
+	// both :53 DNS and elevated networksetup calls with zero prompts on Stop.
+	if needsPrivHelper(m, a.sup.Config()) {
+		ctx, cancel := context.WithTimeout(context.Background(), privAuthTimeout)
+		sess, err := privhelperStart(ctx)
+		cancel()
+		if err != nil {
+			return a.sup.Status(), friendlyPrivErr(err)
+		}
+		a.sysproxyMu.Lock()
+		if a.quitting.Load() {
+			a.sysproxyMu.Unlock()
+			_ = sess.Close()
+			return a.sup.Status(), errors.New("앱을 종료하는 중이에요.")
+		}
+		a.closePrivSessionLocked()
+		a.privSess = sess
+		a.sup.SetDNSBackend(sess)
+		a.sysproxyMu.Unlock()
+	}
+
+	if err := a.sup.Start(m); err != nil {
+		a.clearPrivSession()
 		return a.sup.Status(), friendlyStartErr(err)
 	}
 	st := a.sup.WaitSettled(settleDelay)
 	if msg, allFailed := allListenersFailed(st); allFailed {
+		a.sysproxyMu.Lock()
 		_ = a.sup.Stop()
+		a.sup.SetDNSBackend(nil)
+		a.closePrivSessionLocked()
+		a.sysproxyMu.Unlock()
 		return a.sup.Status(), errors.New(msg)
 	}
 	a.maybeApplySystemProxy(st)
 	return st, nil
+}
+
+// needsPrivHelper reports whether starting mode with cfg should elevate via
+// the macOS session helper (darwin non-root + DNS mode on a port < 1024).
+func needsPrivHelper(mode supervisor.Mode, cfg config.Config) bool {
+	if !privhelperSupported() {
+		return false
+	}
+	if mode != supervisor.ModeRun && mode != supervisor.ModeResolve {
+		return false
+	}
+	return isPrivilegedPort(cfg.DNSListen)
+}
+
+func isPrivilegedPort(addr string) bool {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil {
+		return false
+	}
+	return p > 0 && p < 1024
+}
+
+func (a *App) clearPrivSession() {
+	a.sysproxyMu.Lock()
+	if a.sup != nil {
+		a.sup.SetDNSBackend(nil)
+	}
+	a.closePrivSessionLocked()
+	a.sysproxyMu.Unlock()
+}
+
+func (a *App) closePrivSessionLocked() {
+	if a.privSess == nil {
+		return
+	}
+	if err := a.privSess.Close(); err != nil {
+		log.Printf("gui: privhelper close: %v", err)
+	}
+	a.privSess = nil
+}
+
+// teardownServers restores OS proxy settings, stops running servers (releasing
+// :53 while the helper is still alive), and closes any active helper session.
+func (a *App) teardownServers() {
+	a.sysproxyMu.Lock()
+	a.restoreSystemProxyLocked()
+	if a.sup != nil {
+		if err := a.sup.Stop(); err != nil && !errors.Is(err, supervisor.ErrNotRunning) {
+			log.Printf("gui: server shutdown: %v", err)
+		}
+		a.sup.SetDNSBackend(nil)
+	}
+	a.closePrivSessionLocked()
+	a.sysproxyMu.Unlock()
 }
 
 // allListenersFailed reports whether every listener of a just-started session is
@@ -301,6 +403,10 @@ func (a *App) Stop() (supervisor.State, error) {
 	a.sysproxyMu.Lock()
 	a.restoreSystemProxyLocked()
 	err := a.sup.Stop()
+	if a.sup != nil {
+		a.sup.SetDNSBackend(nil)
+	}
+	a.closePrivSessionLocked()
 	a.sysproxyMu.Unlock()
 	if err != nil {
 		return a.sup.Status(), friendlyStopErr(err)
@@ -368,7 +474,14 @@ func (a *App) maybeApplySystemProxy(st supervisor.State) {
 	// must still be undone by this session's Stop/Shutdown, not left only for the
 	// next launch's RecoverStale.
 	a.sysproxyOn = true
-	touched, err := sysproxyApply(s)
+	var (
+		touched bool
+	)
+	if a.privSess != nil {
+		touched, err = sysproxyApplyWithOps(s, a.privSess)
+	} else {
+		touched, err = sysproxyApply(s)
+	}
 	if !touched {
 		// Apply gave up before changing anything (it could not snapshot or save the
 		// previous state), so this session owes no restore. Clearing the flag again
@@ -401,7 +514,15 @@ func (a *App) restoreSystemProxyLocked() {
 	if !a.sysproxyOn {
 		return
 	}
-	restored, err := sysproxyRestore()
+	var (
+		restored bool
+		err      error
+	)
+	if a.privSess != nil {
+		restored, err = sysproxyRestoreWithOps(a.privSess)
+	} else {
+		restored, err = sysproxyRestore()
+	}
 	if err != nil {
 		a.emitSysProxy("error", "시스템 프록시를 원래대로 되돌리지 못했어요. 네트워크 설정을 확인해 주세요.")
 		return
@@ -413,7 +534,13 @@ func (a *App) restoreSystemProxyLocked() {
 		// is about to close, with no backup left for the next launch to recover
 		// from, i.e. an internet outage the user has to fix by hand. We cannot
 		// reproduce their previous setting, but we can stop routing through us.
-		if derr := sysproxyDisable(); derr != nil {
+		var derr error
+		if a.privSess != nil {
+			derr = sysproxyDisableWithOps(a.privSess)
+		} else {
+			derr = sysproxyDisable()
+		}
+		if derr != nil {
 			a.emitSysProxy("error", "시스템 프록시 원복 정보가 사라져 자동 복원에 실패했어요. OS 설정에서 프록시를 직접 꺼 주세요.")
 			return
 		}
@@ -617,10 +744,7 @@ func (a *App) awaitTerminationSignal(ch <-chan os.Signal) {
 // racing us cannot be turned into a hide-to-tray.
 func (a *App) shutdownForTermination() {
 	a.quitting.Store(true)
-	a.restoreSystemProxy()
-	if a.sup != nil {
-		_ = a.sup.Stop()
-	}
+	a.teardownServers()
 	a.releaseInstanceLock()
 }
 
@@ -628,10 +752,7 @@ func (a *App) shutdownForTermination() {
 // BeforeClose to allow the close instead of hiding to the tray.
 func (a *App) Quit() {
 	a.quitting.Store(true)
-	a.restoreSystemProxy()
-	if a.sup != nil {
-		_ = a.sup.Stop()
-	}
+	a.teardownServers()
 	if ctx := a.runtimeContext(); ctx != nil {
 		wailsQuit(ctx)
 	}
@@ -663,6 +784,13 @@ func (a *App) cancelBackgroundCheck() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func friendlyPrivErr(err error) error {
+	if errors.Is(err, privhelper.ErrAuthCanceled) {
+		return errors.New("관리자 권한 승인이 취소되었어요. 권한 없이 쓰려면 '프록시' 모드를 선택해 주세요.")
+	}
+	return fmt.Errorf("관리자 권한으로 로컬 DNS를 시작하지 못했어요: %v", err)
 }
 
 func friendlyStartErr(err error) error {

@@ -50,10 +50,14 @@ func apply(s Settings) error {
 	port := strconv.Itoa(s.Port)
 	var firstErr error
 	for _, svc := range services {
+		bypass := s.Bypass
+		if len(bypass) > 0 {
+			bypass = mergeBypassDomains(getProxyBypassDomains(svc), bypass)
+		}
 		// Stop at the first failure for a service: never enable the proxy state
 		// (a later command in the sequence) on top of a server-set that failed,
 		// which would route traffic to a stale/unset server.
-		for _, args := range applyDarwinArgs(svc, s.Host, port, s.Bypass) {
+		for _, args := range applyDarwinArgs(svc, s.Host, port, bypass) {
 			out, err := runCmd("networksetup", args...)
 			if err != nil {
 				if firstErr == nil {

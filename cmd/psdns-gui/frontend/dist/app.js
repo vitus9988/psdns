@@ -292,7 +292,9 @@
       if (!running) {
         if (!(await persist())) { return; }
         clearSysProxyNotice(); // a fresh Start reports its own sysproxy outcome
-        $("heroTitle").textContent = "켜는 중이에요…";
+        $("heroTitle").textContent = (mode === "run" || mode === "resolve")
+          ? "권한을 확인하고 켜는 중이에요…"
+          : "켜는 중이에요…";
         lastState = await app.Start(mode);
       } else {
         lastState = await app.Stop();
@@ -303,6 +305,7 @@
       render();
       notifyFallback();
     } catch (e) {
+      renderStatus();
       showError(String(e.message || e));
     } finally {
       btn.disabled = false;

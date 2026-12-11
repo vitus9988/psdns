@@ -82,6 +82,10 @@ func TestStartRollsBackWhenNothingBound(t *testing.T) {
 // resolves, so the working ones keep serving and the UI reports the rest.
 func TestStartKeepsPartialSuccess(t *testing.T) {
 	redirectConfigDir(t)
+	prevPriv := privhelperSupported
+	privhelperSupported = func() bool { return false }
+	t.Cleanup(func() { privhelperSupported = prevPriv })
+
 	a := &App{sup: supervisor.New(config.Default())}
 	a.setRuntimeContext(context.Background())
 	cfg := uiconfig.FromConfig(config.Default())
