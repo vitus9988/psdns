@@ -19,13 +19,14 @@ import (
 // Close) is the embedded server; only handle is HTTP-specific.
 type HTTPProxy struct {
 	server
-	res *resolver.Resolver
-	cfg config.Config
+	res       *resolver.Resolver
+	cfg       config.Config
+	fragCache *fragCache
 }
 
 // NewHTTP creates an HTTP CONNECT proxy.
 func NewHTTP(res *resolver.Resolver, cfg config.Config) *HTTPProxy {
-	p := &HTTPProxy{res: res, cfg: cfg}
+	p := &HTTPProxy{res: res, cfg: cfg, fragCache: newFragCache()}
 	p.onConn = p.handle
 	return p
 }
@@ -81,7 +82,12 @@ func (p *HTTPProxy) handleConnect(client net.Conn, br *bufio.Reader, req *http.R
 
 	// br may already hold ClientHello bytes the client pipelined after CONNECT,
 	// so the client→upstream direction must read from br, not the raw conn.
-	relay(br, client, upstream, p.cfg)
+	redial := func() (net.Conn, error) {
+		rctx, rcancel := context.WithTimeout(context.Background(), p.cfg.Timeout)
+		defer rcancel()
+		return dialUpstream(rctx, p.res, host, port, p.cfg.Timeout)
+	}
+	relayWithFallback(br, client, upstream, host, p.cfg, p.fragCache, redial)
 }
 
 // handlePlain forwards a plaintext HTTP request to the resolved origin. The OS
@@ -160,19 +166,31 @@ func (p *HTTPProxy) handlePlain(client net.Conn, br *bufio.Reader, req *http.Req
 			return
 		}
 
-		_ = upstream.SetReadDeadline(time.Now().Add(p.cfg.Timeout))
-		resp, rerr := http.ReadResponse(bufio.NewReader(upstream), req)
-		_ = upstream.SetReadDeadline(time.Time{})
-		if rerr != nil {
-			_ = upstream.Close()
-			return
+		upReader := bufio.NewReader(upstream)
+		var resp *http.Response
+		for {
+			_ = upstream.SetReadDeadline(time.Now().Add(p.cfg.Timeout))
+			var rerr error
+			resp, rerr = http.ReadResponse(upReader, req)
+			_ = upstream.SetReadDeadline(time.Time{})
+			if rerr != nil {
+				_ = upstream.Close()
+				return
+			}
+			werr = resp.Write(client)
+			_ = resp.Body.Close()
+			if werr != nil {
+				_ = upstream.Close()
+				return
+			}
+			// Forward interim 1xx responses (e.g. 100 Continue, 103 Early Hints)
+			// and keep reading the final response on the same upstream socket.
+			if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != http.StatusSwitchingProtocols {
+				continue
+			}
+			break
 		}
-		werr = resp.Write(client)
-		_ = resp.Body.Close()
 		_ = upstream.Close()
-		if werr != nil {
-			return
-		}
 
 		// Continue only while both ends keep the connection alive.
 		if req.Close || resp.Close {

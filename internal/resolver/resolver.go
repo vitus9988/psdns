@@ -40,6 +40,13 @@ type Resolver struct {
 	// mode the OS resolver is psdns itself.
 	Fallback func(ctx context.Context, host string) ([]net.IP, error)
 
+	// DoHTimeout caps the DoH phase of a single lookup before Fallback runs.
+	// Keeping it shorter than the caller's dial budget (default 4s vs 10s)
+	// prevents a hanging DoH query from exhausting the entire request timeout
+	// before Fallback and TCP dial even get a chance to run. Zero uses
+	// defaultDoHTimeout.
+	DoHTimeout time.Duration
+
 	doh   doh.Exchanger
 	mu    sync.Mutex
 	cache map[string]entry
@@ -66,6 +73,18 @@ func New(c doh.Exchanger) *Resolver {
 // done (via the select in Resolve); this is only a safety ceiling so that a
 // pathological upstream cannot leave the lookup goroutine running forever.
 const maxLookupTime = 30 * time.Second
+
+// defaultDoHTimeout bounds the DoH phase inside runLookup so a stalled DoH
+// query still leaves room inside a 10s proxy timeout for Fallback + TCP dial.
+const defaultDoHTimeout = 4 * time.Second
+
+// Invalidate drops any cached entry for host (case-insensitive) so the next
+// lookup re-queries upstream instead of sticking to an unreachable cached IP.
+func (r *Resolver) Invalidate(host string) {
+	r.mu.Lock()
+	delete(r.cache, strings.ToLower(host))
+	r.mu.Unlock()
+}
 
 // Resolve returns the IPs for host. An IP literal is returned unchanged.
 func (r *Resolver) Resolve(ctx context.Context, host string) ([]net.IP, error) {
@@ -115,16 +134,28 @@ func (r *Resolver) runLookup(key string, call *inflightCall) {
 	ctx, cancel := context.WithTimeout(context.Background(), maxLookupTime)
 	defer cancel()
 
-	ips, ttl, err := r.lookup(ctx, key)
+	dohBudget := r.DoHTimeout
+	if dohBudget <= 0 || dohBudget > maxLookupTime {
+		dohBudget = defaultDoHTimeout
+	}
+	dohCtx, dohCancel := context.WithTimeout(ctx, dohBudget)
+	ips, ttl, partialIPv4Err, err := r.lookup(dohCtx, key)
+	dohCancel()
 	if err == nil && len(ips) == 0 {
 		err = fmt.Errorf("no addresses for %s", key)
 	}
-	cache := err == nil
-	if err != nil && r.Fallback != nil {
+	// Never cache an IPv6-only answer when the A query failed with an error:
+	// an IPv4-only client would be stuck getting 502 until TTL expires.
+	cache := err == nil && !partialIPv4Err
+	if (err != nil || partialIPv4Err) && r.Fallback != nil {
 		// Not cached: if DoH only hiccupped, a system-DNS answer (possibly a
 		// forged block page) must not outlive the hiccup.
 		if fips, ferr := r.Fallback(ctx, key); ferr == nil && len(fips) > 0 {
-			ips, err = fips, nil
+			if err != nil {
+				ips, err = fips, nil
+			} else {
+				ips = prependIPv4(fips, ips)
+			}
 		}
 	}
 
@@ -138,6 +169,32 @@ func (r *Resolver) runLookup(key string, call *inflightCall) {
 
 	call.ips, call.err = ips, err
 	close(call.done)
+}
+
+// prependIPv4 places any IPv4 addresses from extra ahead of base (deduped),
+// used when A failed over DoH while AAAA succeeded so IPv4-only networks still
+// have a reachable candidate without caching the fallback.
+func prependIPv4(extra, base []net.IP) []net.IP {
+	var out []net.IP
+	seen := make(map[string]struct{}, len(extra)+len(base))
+	for _, ip := range extra {
+		if ip.To4() == nil {
+			continue
+		}
+		s := ip.String()
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	for _, ip := range base {
+		s := ip.String()
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 // SystemLookup resolves host with the OS resolver (mDNS, hosts file, intranet
@@ -216,7 +273,7 @@ type familyResult struct {
 // resolutionDelay for the other, so a hung query for one family cannot hold up a
 // name the other already resolved. An error is returned only when neither family
 // produced any address (both empty or both failed).
-func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Duration, error) {
+func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Duration, bool, error) {
 	fqdn := dns.Fqdn(host)
 
 	query := func(qtype uint16) familyResult {
@@ -227,6 +284,9 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Dura
 		resp, err := r.doh.Exchange(ctx, m)
 		if err != nil {
 			return familyResult{qtype: qtype, err: err}
+		}
+		if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
+			return familyResult{qtype: qtype, err: fmt.Errorf("doh rcode %s", dns.RcodeToString[resp.Rcode])}
 		}
 		res := familyResult{qtype: qtype}
 		for _, rr := range resp.Answer {
@@ -281,7 +341,7 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Dura
 	case res := <-ch:
 		merge(res)
 	case <-ctx.Done():
-		return nil, 0, ctx.Err()
+		return nil, 0, false, ctx.Err()
 	}
 
 	// Only an A-first answer gets the short grace period for AAAA. If AAAA came
@@ -290,8 +350,6 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Dura
 	// an IPv6-only result — cached for the TTL — that fails with "no route to
 	// host" on the many networks without IPv6, breaking a site that loads fine
 	// without psdns.
-	// ponytail: an answered AAAA with a hung A waits out the caller's timeout;
-	// race the families at dial time if that ever shows up.
 	if len(v4) > 0 {
 		timer := time.NewTimer(resolutionDelay)
 		defer timer.Stop()
@@ -306,7 +364,7 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Dura
 		case res := <-ch:
 			merge(res)
 		case <-ctx.Done():
-			return nil, 0, ctx.Err()
+			return nil, 0, false, ctx.Err()
 		}
 	}
 
@@ -317,9 +375,9 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Dura
 
 	if len(ips) == 0 {
 		if firstErr != nil {
-			return nil, 0, firstErr
+			return nil, 0, false, firstErr
 		}
-		return nil, 0, nil
+		return nil, 0, false, nil
 	}
 
 	d := time.Duration(ttl) * time.Second
@@ -329,5 +387,6 @@ func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Dura
 	if d > maxTTL {
 		d = maxTTL
 	}
-	return ips, d, nil
+	partialIPv4Err := len(v4) == 0 && len(v6) > 0 && firstErr != nil
+	return ips, d, partialIPv4Err, nil
 }

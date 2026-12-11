@@ -135,3 +135,48 @@ func TestHedgedContextCancelBeforeFallback(t *testing.T) {
 		t.Fatalf("fallback called %d times, want 0", got)
 	}
 }
+
+func TestHedgedRetriesOnServfailAndRefused(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeRefused} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			h := doh.NewHedged([]doh.Exchanger{
+				exchangerFunc(func(_ context.Context, q *dns.Msg) (*dns.Msg, error) {
+					r := testResponse(q)
+					r.Rcode = rcode
+					return r, nil
+				}),
+				exchangerFunc(func(_ context.Context, q *dns.Msg) (*dns.Msg, error) {
+					return testResponse(q), nil
+				}),
+			}, time.Hour)
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			resp, err := h.Exchange(ctx, testQuery())
+			if err != nil {
+				t.Fatalf("Exchange: %v", err)
+			}
+			if resp.Rcode != dns.RcodeSuccess {
+				t.Fatalf("Rcode = %s, want NOERROR from fallback", dns.RcodeToString[resp.Rcode])
+			}
+		})
+	}
+
+	// When every upstream returns SERVFAIL, the last SERVFAIL response is returned.
+	h := doh.NewHedged([]doh.Exchanger{
+		exchangerFunc(func(_ context.Context, q *dns.Msg) (*dns.Msg, error) {
+			r := testResponse(q)
+			r.Rcode = dns.RcodeServerFailure
+			return r, nil
+		}),
+		exchangerFunc(func(_ context.Context, q *dns.Msg) (*dns.Msg, error) {
+			r := testResponse(q)
+			r.Rcode = dns.RcodeServerFailure
+			return r, nil
+		}),
+	}, 0)
+	resp, err := h.Exchange(context.Background(), testQuery())
+	if err != nil || resp == nil || resp.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("all-SERVFAIL = (%v, %v), want SERVFAIL msg", resp, err)
+	}
+}

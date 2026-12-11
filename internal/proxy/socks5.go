@@ -18,13 +18,14 @@ import (
 // SOCKS-specific.
 type SOCKSProxy struct {
 	server
-	res *resolver.Resolver
-	cfg config.Config
+	res       *resolver.Resolver
+	cfg       config.Config
+	fragCache *fragCache
 }
 
 // NewSOCKS creates a SOCKS5 proxy.
 func NewSOCKS(res *resolver.Resolver, cfg config.Config) *SOCKSProxy {
-	p := &SOCKSProxy{res: res, cfg: cfg}
+	p := &SOCKSProxy{res: res, cfg: cfg, fragCache: newFragCache()}
 	p.onConn = p.handle
 	return p
 }
@@ -100,7 +101,12 @@ func (p *SOCKSProxy) handle(client net.Conn) {
 	}
 
 	reply(client, 0x00) // succeeded
-	relay(br, client, upstream, p.cfg)
+	redial := func() (net.Conn, error) {
+		rctx, rcancel := context.WithTimeout(context.Background(), p.cfg.Timeout)
+		defer rcancel()
+		return dialUpstream(rctx, p.res, host, port, p.cfg.Timeout)
+	}
+	relayWithFallback(br, client, upstream, host, p.cfg, p.fragCache, redial)
 }
 
 // readAddr reads a SOCKS5 address of the given ATYP and returns it as a host

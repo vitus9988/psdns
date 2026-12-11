@@ -152,12 +152,14 @@ func TestWriteFirstNone(t *testing.T) {
 
 func TestWriteTLSRecordsNonTLSUnchanged(t *testing.T) {
 	data := []byte("plain non-tls payload bytes")
-	w := &recWriter{}
-	if err := WriteFirst(w, data, config.FragTLSRecord, 0); err != nil {
-		t.Fatalf("WriteFirst: %v", err)
-	}
-	if len(w.writes) != 1 || !bytes.Equal(w.writes[0], data) {
-		t.Fatalf("non-TLS payload must be written unmodified")
+	for _, strat := range []config.FragStrategy{config.FragSplit, config.FragTLSRecord} {
+		w := &recWriter{}
+		if err := WriteFirst(w, data, strat, 0); err != nil {
+			t.Fatalf("WriteFirst(%s): %v", strat, err)
+		}
+		if len(w.writes) != 1 || !bytes.Equal(w.writes[0], data) {
+			t.Fatalf("%s: non-TLS payload must be written unmodified, got %d writes", strat, len(w.writes))
+		}
 	}
 }
 
