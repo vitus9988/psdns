@@ -6,6 +6,7 @@
 package supervisor
 
 import (
+	"context"
 	"log"
 	"net"
 	"sync"
@@ -17,6 +18,15 @@ import (
 	"github.com/vitus9988/psdns/internal/proxy"
 	"github.com/vitus9988/psdns/internal/resolver"
 )
+
+// DNSBackend runs the local DNS server for ModeResolve and ModeRun. When nil
+// on a Supervisor, the in-process *dnssrv.Server is used. On macOS the GUI
+// injects a privhelper.Session so :53 binds under the root helper while HTTP
+// and SOCKS5 proxies remain unprivileged.
+type DNSBackend interface {
+	StartDNS(ctx context.Context, cfg config.Config) (boundAddr string, err error)
+	StopDNS(ctx context.Context) error
+}
 
 // Listener is the live status of one underlying server.
 type Listener struct {
@@ -60,9 +70,11 @@ type Supervisor struct {
 
 	// Underlying servers are one-shot (their listeners cannot be reopened after
 	// Close/Shutdown), so a fresh set is allocated on every Start.
-	dns  *dnssrv.Server
-	http *proxy.HTTPProxy
-	sock *proxy.SOCKSProxy
+	dns        *dnssrv.Server
+	dnsBackend DNSBackend // optional remote DNS runner (macOS privhelper)
+	dnsActive  bool       // true when dnsBackend started a listener this run
+	http       *proxy.HTTPProxy
+	sock       *proxy.SOCKSProxy
 
 	listeners map[string]*Listener // keyed by Kind; updated by serve goroutines
 }
@@ -70,6 +82,17 @@ type Supervisor struct {
 // New returns a Supervisor seeded with cfg (use config.Default()).
 func New(cfg config.Config) *Supervisor {
 	return &Supervisor{cfg: cfg, listeners: map[string]*Listener{}}
+}
+
+// SetDNSBackend installs (or clears, with nil) a remote DNS runner used by the
+// next Start for ModeResolve/ModeRun. Safe to call while stopped; ignored if
+// a session is already running.
+func (s *Supervisor) SetDNSBackend(b DNSBackend) {
+	s.mu.Lock()
+	if !s.running {
+		s.dnsBackend = b
+	}
+	s.mu.Unlock()
 }
 
 // Start brings up the servers for mode. It returns an error only for caller
@@ -161,6 +184,32 @@ func (s *Supervisor) Start(mode Mode) error {
 		}()
 	}
 
+	startDNS := func() {
+		if s.dnsBackend != nil {
+			l := &Listener{Kind: KindDNS, Addr: s.cfg.DNSListen}
+			s.listeners[KindDNS] = l
+			timeout := s.cfg.Timeout
+			if timeout <= 0 {
+				timeout = 10 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			addr, derr := s.dnsBackend.StartDNS(ctx, s.cfg)
+			cancel()
+			if derr != nil {
+				l.Err = classifyBindErr(KindDNS, s.cfg.DNSListen, derr)
+				return
+			}
+			if addr != "" {
+				l.Addr = addr
+			}
+			l.Up = true
+			s.dnsActive = true
+			return
+		}
+		s.dns = dnssrv.New(client, s.cfg.DNSListen, s.cfg.Timeout)
+		start(KindDNS, s.cfg.DNSListen, s.dns.ListenAndServe)
+	}
+
 	switch mode {
 	case ModeProxy:
 		s.http = proxy.NewHTTP(res, s.cfg)
@@ -168,13 +217,11 @@ func (s *Supervisor) Start(mode Mode) error {
 		startProxy(KindHTTP, s.cfg.ProxyListen, s.http)
 		startProxy(KindSOCKS, s.cfg.SocksListen, s.sock)
 	case ModeResolve:
-		s.dns = dnssrv.New(client, s.cfg.DNSListen, s.cfg.Timeout)
-		start(KindDNS, s.cfg.DNSListen, s.dns.ListenAndServe)
+		startDNS()
 	case ModeRun:
-		s.dns = dnssrv.New(client, s.cfg.DNSListen, s.cfg.Timeout)
 		s.http = proxy.NewHTTP(res, s.cfg)
 		s.sock = proxy.NewSOCKS(res, s.cfg)
-		start(KindDNS, s.cfg.DNSListen, s.dns.ListenAndServe)
+		startDNS()
 		startProxy(KindHTTP, s.cfg.ProxyListen, s.http)
 		startProxy(KindSOCKS, s.cfg.SocksListen, s.sock)
 	}
@@ -215,6 +262,11 @@ func (s *Supervisor) Stop() error {
 			log.Printf("supervisor: dns shutdown: %v", err)
 		}
 	}
+	var remoteDNS DNSBackend
+	if s.dnsActive {
+		remoteDNS = s.dnsBackend
+		s.dnsActive = false
+	}
 	s.http, s.sock, s.dns = nil, nil, nil
 	// Drop the stale listener snapshot so Status stops reporting the (now
 	// Up:false) listeners of the run that just ended; the next Start allocates a
@@ -226,8 +278,16 @@ func (s *Supervisor) Stop() error {
 	s.mode = ""
 	wg := s.serveWG
 	s.serveWG = nil
-	// Release mu before waiting: the goroutines take it on their way out.
+	// Release mu before waiting: the goroutines take it on their way out, and
+	// remoteDNS.StopDNS runs an IPC round-trip while opMu still holds off Start.
 	s.mu.Unlock()
+	if remoteDNS != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := remoteDNS.StopDNS(ctx); err != nil {
+			log.Printf("supervisor: remote dns shutdown: %v", err)
+		}
+		cancel()
+	}
 	if wg != nil {
 		wg.Wait()
 	}

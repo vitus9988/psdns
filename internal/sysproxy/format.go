@@ -1,6 +1,7 @@
 package sysproxy
 
 import (
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -303,4 +304,84 @@ func parseProxyBypassDomains(b []byte) []string {
 		out = append(out, ln)
 	}
 	return out
+}
+
+// mergeBypassDomains combines desired bypass entries with any pre-existing
+// entries configured on the OS, preserving order and deduplicating
+// case-insensitively so psdns does not drop corporate/VPN bypass rules while
+// running.
+func mergeBypassDomains(existing, desired []string) []string {
+	if len(desired) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(desired)+len(existing))
+	seen := make(map[string]struct{}, len(desired)+len(existing))
+	for _, list := range [][]string{desired, existing} {
+		for _, d := range list {
+			k := strings.ToLower(strings.TrimSpace(d))
+			if k == "" {
+				continue
+			}
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+// ValidateBackup checks that a Backup received over an IPC trust boundary
+// carries only safe values before handing it to OS commands (no leading '-'
+// flag injection, no control characters, valid port ranges).
+func ValidateBackup(b Backup) error {
+	if b.Darwin == nil {
+		return nil
+	}
+	for _, svc := range b.Darwin.Services {
+		if err := validateSafeArg("service", svc.Name, true); err != nil {
+			return err
+		}
+		if svc.WebPort < 0 || svc.WebPort > 65535 {
+			return fmt.Errorf("sysproxy: invalid web port %d", svc.WebPort)
+		}
+		if svc.SecurePort < 0 || svc.SecurePort > 65535 {
+			return fmt.Errorf("sysproxy: invalid secure port %d", svc.SecurePort)
+		}
+		if svc.WebServer != "" {
+			if err := validateSafeArg("web server", svc.WebServer, false); err != nil {
+				return err
+			}
+		}
+		if svc.SecureServer != "" {
+			if err := validateSafeArg("secure server", svc.SecureServer, false); err != nil {
+				return err
+			}
+		}
+		for _, dom := range svc.Bypass {
+			if err := validateSafeArg("bypass", dom, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateSafeArg(label, s string, allowSpace bool) error {
+	if s == "" || len(s) > 256 {
+		return fmt.Errorf("sysproxy: invalid %s length", label)
+	}
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("sysproxy: %s must not start with '-': %q", label, s)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("sysproxy: %s contains control byte", label)
+		}
+		if !allowSpace && (c == ' ' || c == '\t') {
+			return fmt.Errorf("sysproxy: %s contains whitespace: %q", label, s)
+		}
+	}
+	return nil
 }

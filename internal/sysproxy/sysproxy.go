@@ -142,6 +142,28 @@ func Alive(host string, port int, timeout time.Duration) bool {
 	return true
 }
 
+// Ops executes the OS-mutating half of Apply/Restore/Disable while backup
+// capture, persistence, and stale-state checks stay in this package (and in the
+// non-root user's config directory). A nil Ops uses the in-process OS functions.
+type Ops interface {
+	Apply(s Settings, backup Backup) error
+	Restore(b Backup) error
+	Disable() error
+}
+
+// ApplyOS applies s directly to the OS without reading or writing the backup
+// file. Intended for the privileged helper process, which receives validated
+// settings from the unprivileged GUI that owns the backup file.
+func ApplyOS(s Settings) error { return osApply(s) }
+
+// RestoreOS restores b directly to the OS without reading or deleting the
+// backup file. Intended for the privileged helper process.
+func RestoreOS(b Backup) error { return osRestore(b) }
+
+// DisableOS turns the OS web proxy off directly without touching any backup
+// file. Intended for the privileged helper process.
+func DisableOS() error { return osDisable() }
+
 // Apply points the OS web proxy at s. The first call (no live backup on disk)
 // snapshots the current OS proxy state so Restore can put it back; a pre-existing
 // backup is preserved, because it means we already applied and the snapshot must
@@ -158,21 +180,40 @@ func Alive(host string, port int, timeout time.Duration) bool {
 // missing, and "put it back somehow" would switch off a setting that was never
 // ours (see the GUI's DisableApplied fallback).
 func Apply(s Settings) (touched bool, err error) {
+	return ApplyWithOps(s, nil)
+}
+
+// ApplyWithOps is Apply delegating the OS mutation to ops when non-nil. The
+// backup snapshot is always captured and stored in the calling user's config
+// directory so crash recovery (RecoverStale) can still read it.
+func ApplyWithOps(s Settings, ops Ops) (touched bool, err error) {
+	var b Backup
 	if !backupExists() {
-		b, err := osCapture()
+		captured, err := osCapture()
 		if err != nil {
 			return false, err
 		}
 		// Never snapshot a state that only "worked" because of us: a leftover
 		// entry pointing at our own address, or at a dead loopback proxy, is
 		// flipped to disabled so a later Restore cannot cut the network.
-		b = neutralizeStale(b, s, func(host string, port int) bool { return Alive(host, port, ProbeTimeout) })
+		b = neutralizeStale(captured, s, func(host string, port int) bool { return Alive(host, port, ProbeTimeout) })
 		b.Version = backupVersion
 		b.OS = runtime.GOOS
 		b.AppliedProxy = net.JoinHostPort(s.Host, strconv.Itoa(s.Port))
 		if err := writeBackup(b); err != nil {
 			return false, err
 		}
+	} else if ops != nil {
+		existing, ok, err := readBackup()
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			b = existing
+		}
+	}
+	if ops != nil {
+		return true, ops.Apply(s, b)
 	}
 	return true, osApply(s)
 }
@@ -185,7 +226,15 @@ func Apply(s Settings) (touched bool, err error) {
 // instance), the proxy is still pointed at it with no snapshot left — see
 // DisableApplied for the fallback that keeps the network working.
 func Restore() (restored bool, err error) {
-	return restoreBackup()
+	return restoreBackupWith(osRestore)
+}
+
+// RestoreWithOps is Restore delegating the OS mutation to ops when non-nil.
+func RestoreWithOps(ops Ops) (restored bool, err error) {
+	if ops == nil {
+		return restoreBackupWith(osRestore)
+	}
+	return restoreBackupWith(ops.Restore)
 }
 
 // DisableApplied turns the OS web proxy off. It is the fallback for the one case
@@ -195,6 +244,14 @@ func Restore() (restored bool, err error) {
 // through a proxy that is about to disappear, so the network keeps working — and
 // it needs no backup, so it is safe to call more than once.
 func DisableApplied() error { return osDisable() }
+
+// DisableWithOps is DisableApplied delegating to ops when non-nil.
+func DisableWithOps(ops Ops) error {
+	if ops == nil {
+		return osDisable()
+	}
+	return ops.Disable()
+}
 
 // RecoverStale restores a backup left by a previous run that exited without
 // restoring (a crash or force-kill). On a clean start there is no backup and it
@@ -231,10 +288,10 @@ func RecoverStale() (bool, error) {
 	return true, deleteBackup()
 }
 
-// restoreBackup is the core of Restore: read the backup, hand it to the OS
-// restore, then delete it. A backup written on a different OS (e.g. a synced
+// restoreBackupWith is the core of Restore: read the backup, hand it to
+// doRestore, then delete it. A backup written on a different OS (e.g. a synced
 // config dir) is discarded rather than applied.
-func restoreBackup() (bool, error) {
+func restoreBackupWith(doRestore func(Backup) error) (bool, error) {
 	b, ok, err := readBackup()
 	if err != nil {
 		return false, err
@@ -245,7 +302,7 @@ func restoreBackup() (bool, error) {
 	if b.OS != runtime.GOOS {
 		return false, deleteBackup()
 	}
-	if err := osRestore(b); err != nil {
+	if err := doRestore(b); err != nil {
 		return false, err
 	}
 	return true, deleteBackup()

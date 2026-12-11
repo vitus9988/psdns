@@ -1,7 +1,10 @@
 package supervisor
 
 import (
+	"context"
 	"net"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -161,5 +164,79 @@ func TestSetConfigAppliesWhenStopped(t *testing.T) {
 	got := sup.Config()
 	if got.Frag != config.FragTLSRecord || got.DoHURL != "https://9.9.9.9/dns-query" {
 		t.Fatalf("config not applied: %+v", got)
+	}
+}
+
+type fakeDNSBackend struct {
+	startAddr string
+	startErr  error
+	started   int
+	stopped   int
+	gotFrag   config.FragStrategy
+}
+
+func (f *fakeDNSBackend) StartDNS(_ context.Context, cfg config.Config) (string, error) {
+	f.started++
+	f.gotFrag = cfg.Frag
+	if f.startErr != nil {
+		return "", f.startErr
+	}
+	return f.startAddr, nil
+}
+
+func (f *fakeDNSBackend) StopDNS(context.Context) error {
+	f.stopped++
+	return nil
+}
+
+func TestStartStopRunWithRemoteDNSBackend(t *testing.T) {
+	c := freeProxyConfig()
+	c.DNSListen = "127.0.0.1:53"
+	c.Frag = config.FragTLSRecord
+	sup := New(c)
+
+	backend := &fakeDNSBackend{startAddr: "127.0.0.1:53"}
+	sup.SetDNSBackend(backend)
+
+	if err := sup.Start(ModeRun); err != nil {
+		t.Fatalf("Start(ModeRun): %v", err)
+	}
+	st := sup.Status()
+	dnsL, ok := findListener(st, KindDNS)
+	if !ok || !dnsL.Up || dnsL.Addr != "127.0.0.1:53" || dnsL.Err != "" {
+		t.Fatalf("remote DNS listener = %+v (ok=%v), want Up on 127.0.0.1:53", dnsL, ok)
+	}
+	if backend.started != 1 || backend.gotFrag != config.FragTLSRecord {
+		t.Fatalf("backend started=%d frag=%q", backend.started, backend.gotFrag)
+	}
+	for _, kind := range []string{KindHTTP, KindSOCKS} {
+		l, ok := findListener(st, kind)
+		if !ok || !l.Up {
+			t.Fatalf("proxy listener %q = %+v (ok=%v), want Up", kind, l, ok)
+		}
+	}
+
+	if err := sup.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if backend.stopped != 1 {
+		t.Fatalf("backend stopped = %d, want 1", backend.stopped)
+	}
+}
+
+func TestRemoteDNSBackendErrorIsClassified(t *testing.T) {
+	c := freeProxyConfig()
+	c.DNSListen = "127.0.0.1:53"
+	sup := New(c)
+	backend := &fakeDNSBackend{startErr: syscall.EADDRINUSE}
+	sup.SetDNSBackend(backend)
+
+	if err := sup.Start(ModeResolve); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sup.Stop() }()
+	dnsL, ok := findListener(sup.Status(), KindDNS)
+	if !ok || dnsL.Up || !strings.Contains(dnsL.Err, "이미 쓰고 있어요") {
+		t.Fatalf("DNS listener = %+v (ok=%v), want friendly EADDRINUSE error", dnsL, ok)
 	}
 }

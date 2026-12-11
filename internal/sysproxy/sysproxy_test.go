@@ -2,8 +2,10 @@ package sysproxy
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"reflect"
+	"runtime"
 	"strconv"
 	"testing"
 )
@@ -48,6 +50,19 @@ func TestBypassWith(t *testing.T) {
 	want := append(DefaultBypass(), "bank.co.kr", "*.bank.co.kr")
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("BypassWith = %v, want %v", got, want)
+	}
+}
+
+func TestMergeBypassDomains(t *testing.T) {
+	existing := []string{"*.corp.internal", "LOCALHOST", "169.254/16"}
+	desired := []string{"localhost", "127.0.0.1", "*.local"}
+	got := mergeBypassDomains(existing, desired)
+	want := []string{"localhost", "127.0.0.1", "*.local", "*.corp.internal", "169.254/16"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("mergeBypassDomains = %v, want %v", got, want)
+	}
+	if got := mergeBypassDomains(existing, nil); got != nil {
+		t.Fatalf("mergeBypassDomains(existing, nil) = %v, want nil", got)
 	}
 }
 
@@ -519,5 +534,121 @@ func TestBackupRoundTrip(t *testing.T) {
 	}
 	if got.Windows.ProxyServerExisted {
 		t.Error("ProxyServerExisted must survive as false (absent vs empty)")
+	}
+}
+
+type fakeOps struct {
+	applied  []Settings
+	backups  []Backup
+	restored []Backup
+	disabled int
+	err      error
+}
+
+func (f *fakeOps) Apply(s Settings, b Backup) error {
+	f.applied = append(f.applied, s)
+	f.backups = append(f.backups, b)
+	return f.err
+}
+
+func (f *fakeOps) Restore(b Backup) error {
+	f.restored = append(f.restored, b)
+	return f.err
+}
+
+func (f *fakeOps) Disable() error {
+	f.disabled++
+	return f.err
+}
+
+func TestApplyRestoreDisableWithOps(t *testing.T) {
+	redirectConfigDir(t)
+	prevCap, prevApply, prevRestore, prevDisable := osCapture, osApply, osRestore, osDisable
+	t.Cleanup(func() {
+		osCapture, osApply, osRestore, osDisable = prevCap, prevApply, prevRestore, prevDisable
+	})
+	osCapture = func() (Backup, error) {
+		return Backup{Darwin: &darwinBackup{Services: []darwinService{{Name: "Wi-Fi"}}}}, nil
+	}
+	osApply = func(Settings) error { t.Error("osApply must not run when ops is supplied"); return nil }
+	osRestore = func(Backup) error { t.Error("osRestore must not run when ops is supplied"); return nil }
+	osDisable = func() error { t.Error("osDisable must not run when ops is supplied"); return nil }
+
+	ops := &fakeOps{}
+	s := Settings{Host: "127.0.0.1", Port: 8080, Bypass: DefaultBypass()}
+	touched, err := ApplyWithOps(s, ops)
+	if err != nil || !touched {
+		t.Fatalf("ApplyWithOps = (%v, %v), want (true, nil)", touched, err)
+	}
+	if len(ops.applied) != 1 || len(ops.backups) != 1 || ops.backups[0].OS != runtime.GOOS {
+		t.Fatalf("ops Apply calls: applied=%+v backups=%+v", ops.applied, ops.backups)
+	}
+	// Second ApplyWithOps reads the existing backup rather than re-capturing.
+	if touched, err := ApplyWithOps(s, ops); err != nil || !touched {
+		t.Fatalf("second ApplyWithOps = (%v, %v)", touched, err)
+	}
+	if len(ops.backups) != 2 || ops.backups[1].AppliedProxy != "127.0.0.1:8080" {
+		t.Fatalf("second ApplyWithOps backup = %+v", ops.backups)
+	}
+
+	restored, err := RestoreWithOps(ops)
+	if err != nil || !restored {
+		t.Fatalf("RestoreWithOps = (%v, %v), want (true, nil)", restored, err)
+	}
+	if len(ops.restored) != 1 {
+		t.Fatalf("ops.restored = %d, want 1", len(ops.restored))
+	}
+	if backupExists() {
+		t.Error("RestoreWithOps must delete backup on success")
+	}
+
+	if err := DisableWithOps(ops); err != nil {
+		t.Fatalf("DisableWithOps: %v", err)
+	}
+	if ops.disabled != 1 {
+		t.Fatalf("ops.disabled = %d, want 1", ops.disabled)
+	}
+
+	// Verify ApplyOS/RestoreOS/DisableOS delegate to os* seams directly.
+	var directCalls int
+	osApply = func(Settings) error { directCalls++; return nil }
+	osRestore = func(Backup) error { directCalls++; return nil }
+	osDisable = func() error { directCalls++; return errors.New("boom") }
+	if err := ApplyOS(s); err != nil {
+		t.Fatalf("ApplyOS: %v", err)
+	}
+	if err := RestoreOS(Backup{}); err != nil {
+		t.Fatalf("RestoreOS: %v", err)
+	}
+	if err := DisableOS(); err == nil {
+		t.Fatal("DisableOS must return osDisable error")
+	}
+	if directCalls != 3 {
+		t.Fatalf("directCalls = %d, want 3", directCalls)
+	}
+}
+
+func TestValidateBackup(t *testing.T) {
+	if err := ValidateBackup(Backup{}); err != nil {
+		t.Fatalf("empty backup: %v", err)
+	}
+	valid := Backup{Darwin: &darwinBackup{Services: []darwinService{
+		{Name: "Wi-Fi", WebEnabled: true, WebServer: "10.0.0.1", WebPort: 3128, Bypass: []string{"*.local", "169.254/16"}},
+	}}}
+	if err := ValidateBackup(valid); err != nil {
+		t.Fatalf("valid darwin backup rejected: %v", err)
+	}
+	badCases := []Backup{
+		{Darwin: &darwinBackup{Services: []darwinService{{Name: "-setwebproxy"}}}},
+		{Darwin: &darwinBackup{Services: []darwinService{{Name: "Wi-Fi", WebPort: 70000}}}},
+		{Darwin: &darwinBackup{Services: []darwinService{{Name: "Wi-Fi", SecurePort: -1}}}},
+		{Darwin: &darwinBackup{Services: []darwinService{{Name: "Wi-Fi", WebServer: "bad host"}}}},
+		{Darwin: &darwinBackup{Services: []darwinService{{Name: "Wi-Fi", SecureServer: "-flag"}}}},
+		{Darwin: &darwinBackup{Services: []darwinService{{Name: "Wi-Fi", Bypass: []string{"ok", "bad\nline"}}}}},
+	}
+	for i, b := range badCases {
+		if err := ValidateBackup(b); err == nil {
+			t.Errorf("badCase #%d must be rejected", i)
+		}
 	}
 }

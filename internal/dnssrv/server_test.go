@@ -136,3 +136,33 @@ func TestListenAndServeReleasesUDPOnTCPBindError(t *testing.T) {
 	}
 	_ = pc.Close()
 }
+
+func TestStartEphemeralPortAndShutdown(t *testing.T) {
+	const want = "198.51.100.99"
+	srv := dnssrv.New(newMockDoH(t, want), "127.0.0.1:0", 5*time.Second)
+	bound, err := srv.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	if bound == "" || bound == "127.0.0.1:0" {
+		t.Fatalf("Start bound = %q, want resolved port", bound)
+	}
+
+	for _, proto := range []string{"udp", "tcp"} {
+		q := new(dns.Msg)
+		q.SetQuestion("example.com.", dns.TypeA)
+		cl := &dns.Client{Net: proto, Timeout: 2 * time.Second}
+		resp, _, err := cl.Exchange(q, bound)
+		if err != nil || len(resp.Answer) == 0 {
+			t.Fatalf("%s exchange via Start() failed: resp=%v err=%v", proto, resp, err)
+		}
+	}
+
+	if err := srv.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if _, err := srv.Start(); err == nil {
+		t.Fatal("Start after Shutdown must fail")
+	}
+}

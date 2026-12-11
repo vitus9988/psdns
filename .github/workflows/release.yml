@@ -56,7 +56,7 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.12
-          args: ./cmd/psdns ./internal/config ./internal/dnssrv ./internal/doh ./internal/frag ./internal/proxy ./internal/relaunch ./internal/resolver ./internal/selfupdate ./internal/supervisor ./internal/sysproxy ./internal/uiconfig
+          args: ./cmd/psdns ./internal/config ./internal/dnssrv ./internal/doh ./internal/frag ./internal/privhelper ./internal/proxy ./internal/relaunch ./internal/resolver ./internal/selfupdate ./internal/supervisor ./internal/sysproxy ./internal/uiconfig
       - name: go test -race (excluding GUI cgo packages)
         shell: bash
         run: go test -race $(go list ./... | grep -vE '/(cmd/psdns-gui|internal/gui)$')

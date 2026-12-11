@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/vitus9988/psdns/internal/gui"
+	"github.com/vitus9988/psdns/internal/privhelper"
 	"github.com/vitus9988/psdns/internal/relaunch"
 	"github.com/vitus9988/psdns/internal/selfupdate"
 )
@@ -149,5 +150,13 @@ func TestMainFatalBranch(t *testing.T) {
 	}
 	if err, ok := got[0].(error); !ok || err == nil {
 		t.Fatalf("logFatal arg = %v (%T), want non-nil error", got[0], got[0])
+	}
+}
+
+func TestRunPrivHelperHandled(t *testing.T) {
+	// privhelper.ServeFlag with no bootstrap file is intercepted before Wails
+	// starts and returns an error cleanly.
+	if err := run([]string{privhelper.ServeFlag}); err == nil {
+		t.Fatal("run(ServeFlag without path) = nil, want error")
 	}
 }

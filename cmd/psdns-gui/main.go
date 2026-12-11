@@ -10,6 +10,7 @@ import (
 	"os"
 
 	"github.com/vitus9988/psdns/internal/gui"
+	"github.com/vitus9988/psdns/internal/privhelper"
 	"github.com/vitus9988/psdns/internal/relaunch"
 	"github.com/vitus9988/psdns/internal/selfupdate"
 	"github.com/wailsapp/wails/v2"
@@ -42,6 +43,9 @@ func main() {
 // cannot.
 func run(args []string) error {
 	if handled, err := relaunch.Run(args); handled {
+		return err
+	}
+	if handled, err := privhelper.Run(args); handled {
 		return err
 	}
 	return wails.Run(appOptions(gui.NewApp(displayVersion())))
