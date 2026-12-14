@@ -120,6 +120,13 @@ bin="$dir/psdns"
 [ -f "$bin" ] || { echo "✗ 아카이브에 CLI 바이너리가 없습니다: $(basename "$bin")" >&2; exit 1; }
 chmod +x "$bin" 2>/dev/null || true
 
+if [ "$os" = darwin ]; then
+  app="$dir/psdns.app"
+  [ -x "$app/Contents/MacOS/psdns-gui" ] || { echo "✗ 아카이브에 macOS GUI 번들(psdns.app)이 없습니다" >&2; exit 1; }
+  codesign --verify --deep --strict "$app" || { echo "✗ psdns.app 코드 서명 검증 실패" >&2; exit 1; }
+  echo "✓ macOS GUI 번들 확인 (psdns.app + codesign)"
+fi
+
 # --- 5) 버전 스모크: 주입된 버전이 태그와 정확히 일치해야 한다 ------------------
 out="$("$bin" version)"
 if [ "$out" != "psdns ${TAG}" ]; then

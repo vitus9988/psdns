@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -93,7 +94,7 @@ func (c *Checker) Apply(ctx context.Context, progress func(Stage, float64)) erro
 func (c *Checker) replace(archive []byte, assetName string) error {
 	if exe, err := osExecutable(); err == nil {
 		if root, ok := macAppBundleRoot(exe); ok {
-			return replaceMacAppBundle(archive, root)
+			return replaceMacAppBundle(archive, root, filepath.Base(exe))
 		}
 	}
 	bin, err := extractBinary(archive, assetName, c.binaryFileName())
