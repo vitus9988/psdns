@@ -62,6 +62,32 @@ static void psdnsInstallTerminateHandler(void) {
 static inline void psdnsDispatchTrayStart(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ psdnsRunTrayStart(); });
 }
+
+// psdnsWakeAppLoop nudges [NSApp run] after Wails's darwin Quit() calls
+// [NSApp stop:] from a background goroutine without posting an NSEvent. Without
+// a synthetic event, [NSApp run] can wait indefinitely for mouse/keyboard input
+// before returning — stalling post-update automatic relaunch.
+static void psdnsWakeAppLoop(void) {
+    if (NSApp == nil) {
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        if (NSApp == nil) {
+            return;
+        }
+        NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                         location:NSZeroPoint
+                                    modifierFlags:0
+                                        timestamp:0
+                                     windowNumber:0
+                                          context:nil
+                                          subtype:0
+                                            data1:0
+                                            data2:0];
+        [NSApp postEvent:ev atStart:YES];
+    });
+}
 */
 import "C"
 
@@ -102,3 +128,7 @@ func startTrayItem(start func()) {
 // through its delegate (⌘Q, Dock Quit, logout). Called from startTray before the
 // tray — and therefore the delegate — exists.
 func setTerminateHandler(h func()) { terminateHandler = h }
+
+// platformWakeAppLoop posts a harmless event on the Cocoa main queue after
+// Wails's Quit() so [NSApp run] exits promptly even without user input.
+func platformWakeAppLoop() { C.psdnsWakeAppLoop() }

@@ -77,6 +77,7 @@ var (
 	wailsWindowUnminimise  = wruntime.WindowUnminimise
 	wailsShow              = wruntime.Show
 	wailsQuit              = wruntime.Quit
+	wakeAppLoop            = platformWakeAppLoop
 )
 
 // App is the object bound to the Wails frontend.
@@ -755,6 +756,7 @@ func (a *App) Quit() {
 	a.teardownServers()
 	if ctx := a.runtimeContext(); ctx != nil {
 		wailsQuit(ctx)
+		wakeAppLoop()
 	}
 }
 

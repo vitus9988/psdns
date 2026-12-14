@@ -87,19 +87,28 @@ func TestEmitSysProxyWithContext(t *testing.T) {
 }
 
 // TestQuitClosesViaRuntime covers Quit's final step: with a live runtime
-// context, the app must be told to quit.
+// context, the app must be told to quit and the event-loop wake hook must run.
 func TestQuitClosesViaRuntime(t *testing.T) {
 	redirectConfigDir(t)
 	quitCalled := false
-	prev := wailsQuit
+	wakeCalled := false
+	prevQuit := wailsQuit
+	prevWake := wakeAppLoop
 	wailsQuit = func(context.Context) { quitCalled = true }
-	t.Cleanup(func() { wailsQuit = prev })
+	wakeAppLoop = func() { wakeCalled = true }
+	t.Cleanup(func() {
+		wailsQuit = prevQuit
+		wakeAppLoop = prevWake
+	})
 
 	a := NewApp("t")
 	a.setRuntimeContext(context.Background())
 	a.Quit()
 	if !quitCalled {
 		t.Fatal("Quit must close the app through the runtime")
+	}
+	if !wakeCalled {
+		t.Fatal("Quit must nudge the platform event loop after runtime.Quit")
 	}
 }
 

@@ -12,3 +12,7 @@ func startTrayItem(start func()) { start() }
 // tray_darwin.go). Elsewhere Wails's OnShutdown still runs, and the signal
 // handler in app.go covers SIGTERM/SIGINT.
 func setTerminateHandler(func()) {}
+
+// platformWakeAppLoop is a no-op off macOS: only AppKit's [NSApp stop:] needs a
+// synthetic event to exit an idle run loop.
+func platformWakeAppLoop() {}
