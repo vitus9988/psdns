@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -91,11 +92,17 @@ func TestAppOptions(t *testing.T) {
 	if opts.OnStartup == nil {
 		t.Error("OnStartup = nil, want non-nil")
 	}
+	if opts.OnDomReady == nil {
+		t.Error("OnDomReady = nil, want non-nil")
+	}
 	if opts.OnShutdown == nil {
 		t.Error("OnShutdown = nil, want non-nil")
 	}
 	if opts.OnBeforeClose == nil {
 		t.Error("OnBeforeClose = nil, want non-nil")
+	}
+	if opts.StartHidden {
+		t.Error("StartHidden = true for manual launch, want false")
 	}
 	if opts.SingleInstanceLock == nil {
 		t.Fatal("SingleInstanceLock = nil, want non-nil")
@@ -158,5 +165,18 @@ func TestRunPrivHelperHandled(t *testing.T) {
 	// starts and returns an error cleanly.
 	if err := run([]string{privhelper.ServeFlag}); err == nil {
 		t.Fatal("run(ServeFlag without path) = nil, want error")
+	}
+}
+
+func TestAppOptionsStartHiddenOnAutostart(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
+	t.Setenv("AppData", filepath.Join(tmp, "appdata"))
+
+	app := gui.NewAppWithOptions("t", gui.Options{AutostartLaunch: true})
+	opts := appOptions(app)
+	if !opts.StartHidden {
+		t.Fatal("StartHidden = false for autostart launch with default autoProtectOnBoot, want true")
 	}
 }

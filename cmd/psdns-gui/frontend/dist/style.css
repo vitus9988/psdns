@@ -221,6 +221,10 @@ body { min-height: 100vh; }
 
 /* Hint */
 .hint { font-size: 13px; color: var(--text-weak); margin-top: var(--s3); line-height: 1.5; }
+.hint--warn {
+  color: var(--danger); background: var(--danger-weak);
+  padding: var(--s3); border-radius: var(--r-field);
+}
 
 /* Rows */
 .row { display: flex; align-items: center; gap: var(--s4); min-height: 56px; }

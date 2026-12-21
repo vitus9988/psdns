@@ -6,9 +6,14 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/vitus9988/psdns/internal/autostart"
+	"github.com/vitus9988/psdns/internal/config"
+	"github.com/vitus9988/psdns/internal/privhelper"
 	"github.com/vitus9988/psdns/internal/supervisor"
 	"github.com/vitus9988/psdns/internal/sysproxy"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -544,5 +549,298 @@ func TestProxyBypassAppliedAndPersisted(t *testing.T) {
 	}
 	if b := NewApp("t").GetConfig().ProxyBypass; b != "" {
 		t.Fatalf("relaunch after clearing loaded %q, want none", b)
+	}
+}
+
+func swapAutostartSeams(t *testing.T) {
+	t.Helper()
+	prevSup, prevStat, prevEn, prevDis, prevSync :=
+		autostartSupported, autostartStatus, autostartEnable, autostartDisable, autostartSync
+	t.Cleanup(func() {
+		autostartSupported, autostartStatus, autostartEnable, autostartDisable, autostartSync =
+			prevSup, prevStat, prevEn, prevDis, prevSync
+	})
+}
+
+func TestAutostartLaunchSelectsStrongestPreset(t *testing.T) {
+	redirectConfigDir(t)
+	swapAutostartSeams(t)
+	autostartSupported = func() bool { return true }
+	autostartStatus = func() (autostart.Status, error) { return autostart.Status{Supported: true}, nil }
+
+	// Manual launch keeps config.Default() unchanged (proxy + split).
+	manual := NewApp("t")
+	if manual.ShouldStartHidden() {
+		t.Fatal("manual launch must never start hidden")
+	}
+	if got := manual.GetConfig(); got.Frag != string(config.FragSplit) || !got.SetSystemProxy {
+		t.Fatalf("manual config = %+v, want frag=split setSystemProxy=true", got)
+	}
+	if got := manual.GetAutostart(); got.InitialMode != string(supervisor.ModeProxy) {
+		t.Fatalf("manual InitialMode = %q, want proxy", got.InitialMode)
+	}
+
+	// OS autostart launch automatically selects the strongest preset:
+	// ModeRun ("둘 다") + FragTLSRecord ("강력") + SetSystemProxy=true.
+	auto := NewAppWithOptions("t", Options{AutostartLaunch: true})
+	if !auto.ShouldStartHidden() {
+		t.Fatal("autostart launch with default autoProtectOnBoot=true must start hidden")
+	}
+	if got := auto.GetConfig(); got.Frag != string(config.FragTLSRecord) || !got.SetSystemProxy {
+		t.Fatalf("autostart config = %+v, want frag=tls-record setSystemProxy=true", got)
+	}
+	if got := auto.GetAutostart(); got.InitialMode != string(supervisor.ModeRun) {
+		t.Fatalf("autostart InitialMode = %q, want run", got.InitialMode)
+	}
+
+	// Turning off autoProtectOnBoot keeps strongest preset but opens window visibly.
+	if _, err := auto.SetAutoProtectOnBoot(false); err != nil {
+		t.Fatalf("SetAutoProtectOnBoot(false): %v", err)
+	}
+	autoVisible := NewAppWithOptions("t", Options{AutostartLaunch: true})
+	if autoVisible.ShouldStartHidden() {
+		t.Fatal("autostart with autoProtectOnBoot=false must open visibly")
+	}
+	if got := autoVisible.GetConfig(); got.Frag != string(config.FragTLSRecord) {
+		t.Fatalf("autostart visible config frag = %q, want tls-record", got.Frag)
+	}
+}
+
+func TestSetAutostartAllowedWhileRunning(t *testing.T) {
+	redirectConfigDir(t)
+	recordEvents(t)
+	swapConflictSeams(t, sysproxy.DetectedProxy{}, false)
+	swapAutostartSeams(t)
+
+	enabled := false
+	autostartSupported = func() bool { return true }
+	autostartStatus = func() (autostart.Status, error) {
+		return autostart.Status{Supported: true, Enabled: enabled}, nil
+	}
+	autostartEnable = func() error { enabled = true; return nil }
+	autostartDisable = func() error { enabled = false; return nil }
+
+	a := startConflictApp(t) // running == true
+
+	st, err := a.SetAutostart(true)
+	if err != nil || !st.Enabled {
+		t.Fatalf("SetAutostart(true) while running = (%+v, %v), want enabled", st, err)
+	}
+	st, err = a.SetAutoProtectOnBoot(false)
+	if err != nil || st.AutoProtectOnBoot {
+		t.Fatalf("SetAutoProtectOnBoot(false) while running = (%+v, %v), want false", st, err)
+	}
+	st, err = a.SetAutostart(false)
+	if err != nil || st.Enabled {
+		t.Fatalf("SetAutostart(false) while running = (%+v, %v), want disabled", st, err)
+	}
+
+	// Failure propagates and leaves state reflecting OS reality.
+	autostartEnable = func() error { return errors.New("격리 경로 오류") }
+	st, err = a.SetAutostart(true)
+	if err == nil || st.Enabled {
+		t.Fatalf("failing SetAutostart(true) = (%+v, %v), want error & disabled", st, err)
+	}
+}
+
+func TestAutoStartProtectionSuccessStaysHidden(t *testing.T) {
+	redirectConfigDir(t)
+	useTempLock(t)
+	swapAutostartSeams(t)
+	swapConflictSeams(t, sysproxy.DetectedProxy{}, false)
+
+	var (
+		mu       sync.Mutex
+		events   []string
+		order    []string
+		revealed bool
+	)
+	prevEmit := wailsEventsEmit
+	wailsEventsEmit = func(_ context.Context, name string, _ ...interface{}) {
+		mu.Lock()
+		events = append(events, name)
+		mu.Unlock()
+	}
+	t.Cleanup(func() { wailsEventsEmit = prevEmit })
+
+	prevWShow, prevUnmin, prevShow := wailsWindowShow, wailsWindowUnminimise, wailsShow
+	wailsWindowShow = func(context.Context) { mu.Lock(); revealed = true; mu.Unlock() }
+	wailsWindowUnminimise = func(context.Context) {}
+	wailsShow = func(context.Context) {}
+	t.Cleanup(func() { wailsWindowShow, wailsWindowUnminimise, wailsShow = prevWShow, prevUnmin, prevShow })
+
+	prevRecover := sysproxyRecoverStale
+	sysproxyRecoverStale = func() (bool, error) {
+		mu.Lock()
+		order = append(order, "recover")
+		mu.Unlock()
+		return false, nil
+	}
+	t.Cleanup(func() { sysproxyRecoverStale = prevRecover })
+
+	autostartSync = func() (bool, error) {
+		mu.Lock()
+		order = append(order, "sync")
+		mu.Unlock()
+		return false, nil
+	}
+	prevPriv := privhelperSupported
+	privhelperSupported = func() bool { return false }
+	t.Cleanup(func() { privhelperSupported = prevPriv })
+
+	a := NewAppWithOptions("t", Options{AutostartLaunch: true})
+	a.updater = stubErrChecker()
+	u := a.GetConfig()
+	// Use ephemeral ports so DNS + HTTP + SOCKS all bind without admin rights.
+	u.DNSListen, u.ProxyListen, u.SocksListen = "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"
+	if _, err := a.SetConfig(u); err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+
+	a.Startup(context.Background())
+	a.autoStartWG.Wait()
+	defer func() {
+		a.trayEnd = func() {}
+		a.Shutdown(context.Background())
+	}()
+
+	st := a.GetStatus()
+	if !st.Running || st.Mode != supervisor.ModeRun {
+		t.Fatalf("status after autostart = %+v, want running in ModeRun", st)
+	}
+	if st.Config.Frag != config.FragTLSRecord {
+		t.Fatalf("frag = %q, want tls-record", st.Config.Frag)
+	}
+	mu.Lock()
+	gotRevealed := revealed
+	gotEvents := append([]string(nil), events...)
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+
+	if gotRevealed {
+		t.Fatal("clean autostart must stay hidden in the tray")
+	}
+	if !slices.Contains(gotEvents, "status:changed") {
+		t.Fatalf("want status:changed event, got %v", gotEvents)
+	}
+	if !slices.Equal(gotOrder, []string{"recover", "sync"}) {
+		t.Fatalf("startup order = %v, want [recover sync]", gotOrder)
+	}
+}
+
+func TestAutoStartProtectionRevealsWindowOnAuthCancel(t *testing.T) {
+	redirectConfigDir(t)
+	useTempLock(t)
+	swapAutostartSeams(t)
+	autostartSync = func() (bool, error) { return false, nil }
+
+	var (
+		mu       sync.Mutex
+		revealed bool
+	)
+	prevWShow, prevUnmin, prevShow := wailsWindowShow, wailsWindowUnminimise, wailsShow
+	wailsWindowShow = func(context.Context) { mu.Lock(); revealed = true; mu.Unlock() }
+	wailsWindowUnminimise = func(context.Context) {}
+	wailsShow = func(context.Context) {}
+	t.Cleanup(func() { wailsWindowShow, wailsWindowUnminimise, wailsShow = prevWShow, prevUnmin, prevShow })
+
+	prevEmit := wailsEventsEmit
+	wailsEventsEmit = func(context.Context, string, ...interface{}) {}
+	t.Cleanup(func() { wailsEventsEmit = prevEmit })
+
+	prevRecover := sysproxyRecoverStale
+	sysproxyRecoverStale = func() (bool, error) { return false, nil }
+	t.Cleanup(func() { sysproxyRecoverStale = prevRecover })
+
+	prevPrivSup, prevPrivStart := privhelperSupported, privhelperStart
+	privhelperSupported = func() bool { return true }
+	privhelperStart = func(context.Context) (privhelper.Session, error) { return nil, privhelper.ErrAuthCanceled }
+	t.Cleanup(func() { privhelperSupported, privhelperStart = prevPrivSup, prevPrivStart })
+
+	a := NewAppWithOptions("t", Options{AutostartLaunch: true})
+	a.updater = stubErrChecker()
+	a.Startup(context.Background())
+	a.autoStartWG.Wait()
+	defer func() {
+		a.trayEnd = func() {}
+		a.Shutdown(context.Background())
+	}()
+
+	if a.GetStatus().Running {
+		t.Fatal("canceled auth must leave protection stopped")
+	}
+	mu.Lock()
+	gotRevealed := revealed
+	mu.Unlock()
+	if !gotRevealed {
+		t.Fatal("failed autostart must reveal the hidden window")
+	}
+	if notice := a.StartupNotice(); !strings.Contains(notice, "취소") {
+		t.Fatalf("StartupNotice = %q, want cancel guidance", notice)
+	}
+}
+
+func TestAutoStartProtectionRevealsWindowOnConflict(t *testing.T) {
+	redirectConfigDir(t)
+	useTempLock(t)
+	swapAutostartSeams(t)
+	autostartSync = func() (bool, error) { return false, nil }
+	swapConflictSeams(t, sysproxy.DetectedProxy{Enabled: true, Host: "127.0.0.1", Port: 3128}, true)
+
+	var (
+		mu       sync.Mutex
+		revealed bool
+	)
+	prevWShow, prevUnmin, prevShow := wailsWindowShow, wailsWindowUnminimise, wailsShow
+	wailsWindowShow = func(context.Context) { mu.Lock(); revealed = true; mu.Unlock() }
+	wailsWindowUnminimise = func(context.Context) {}
+	wailsShow = func(context.Context) {}
+	t.Cleanup(func() { wailsWindowShow, wailsWindowUnminimise, wailsShow = prevWShow, prevUnmin, prevShow })
+
+	prevEmit := wailsEventsEmit
+	wailsEventsEmit = func(context.Context, string, ...interface{}) {}
+	t.Cleanup(func() { wailsEventsEmit = prevEmit })
+
+	prevRecover := sysproxyRecoverStale
+	sysproxyRecoverStale = func() (bool, error) { return false, nil }
+	t.Cleanup(func() { sysproxyRecoverStale = prevRecover })
+
+	prevPriv := privhelperSupported
+	privhelperSupported = func() bool { return false }
+	t.Cleanup(func() { privhelperSupported = prevPriv })
+
+	a := NewAppWithOptions("t", Options{AutostartLaunch: true})
+	a.updater = stubErrChecker()
+	u := a.GetConfig()
+	u.DNSListen, u.ProxyListen, u.SocksListen = "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"
+	if _, err := a.SetConfig(u); err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+
+	a.Startup(context.Background())
+	a.autoStartWG.Wait()
+	defer func() {
+		a.trayEnd = func() {}
+		a.Shutdown(context.Background())
+	}()
+
+	mu.Lock()
+	gotRevealed := revealed
+	mu.Unlock()
+	if !gotRevealed {
+		t.Fatal("system-proxy conflict during autostart must reveal the hidden window")
+	}
+	if notice := a.StartupNotice(); !strings.Contains(notice, "127.0.0.1:3128") {
+		t.Fatalf("StartupNotice = %q, want parked conflict message", notice)
+	}
+}
+
+func TestRelaunchArgsStripsAutostartFlag(t *testing.T) {
+	got := relaunchArgs(42, []string{autostart.LaunchFlag, "--keep"})
+	if slices.Contains(got, autostart.LaunchFlag) {
+		t.Fatalf("relaunchArgs must strip %s, got %v", autostart.LaunchFlag, got)
+	}
+	if !slices.Contains(got, "--keep") {
+		t.Fatalf("relaunchArgs must keep unrelated args, got %v", got)
 	}
 }
