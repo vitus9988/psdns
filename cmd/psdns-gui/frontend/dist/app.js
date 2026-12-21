@@ -12,6 +12,11 @@
     return (go.gui && go.gui.App) || (go.main && go.main.App) || null;
   }
 
+  let mockAutostart = {
+    supported: true, enabled: false, blockedByOs: false,
+    autoProtectOnBoot: true, initialMode: "proxy", needsAdminOnBoot: false, notice: "",
+  };
+
   const mock = {
     Version: async () => "dev (preview)",
     GetConfig: async () => ({
@@ -34,6 +39,9 @@
     CheckUpdate: async () => ({ current: "dev", latest: "", newer: false }),
     ApplyUpdate: async () => { throw "업데이트 자동 설치는 곧 제공될 예정이에요."; },
     SystemProxySupported: async () => true,
+    GetAutostart: async () => ({ ...mockAutostart }),
+    SetAutostart: async (on) => { mockAutostart = { ...mockAutostart, enabled: !!on, blockedByOs: false, notice: "" }; return { ...mockAutostart }; },
+    SetAutoProtectOnBoot: async (on) => { mockAutostart = { ...mockAutostart, autoProtectOnBoot: !!on }; return { ...mockAutostart }; },
     StartupNotice: async () => "",
     Quit: async () => {},
   };
@@ -48,6 +56,7 @@
   let lastState = null;     // last supervisor State
   let lastFrag = "split";   // remembered SNI strategy
   let latestUpdate = null;  // last CheckResult with newer=true
+  let autostart = null;     // last AutostartState from backend
 
   // ---- helpers ---------------------------------------------------------------
   const $ = (id) => document.getElementById(id);
@@ -83,7 +92,9 @@
   // The sysproxy skip/failure reason outlives the toast stream: it explains why
   // protection is on while the OS proxy was left alone, so it stays visible
   // until dismissed, superseded, or the next Start/apply clears it.
-  function showSysProxyNotice(msg) {
+  function showSysProxyNotice(msg, title) {
+    const t = $("sysProxyBannerTitle");
+    if (t) t.textContent = title || "시스템 프록시 자동 설정 안내";
     $("sysProxyBannerSub").textContent = msg || "";
     $("sysProxyBanner").hidden = false;
   }
@@ -134,6 +145,7 @@
     renderMode();
     renderSNI();
     renderSysProxy();
+    renderAutostart();
     renderConn();
     renderAdvanced();
     renderStatus();
@@ -202,6 +214,45 @@
     // Default on: an unset value (older config) reads as enabled.
     const on = !ui || ui.setSystemProxy !== false;
     $("sysProxyToggle").setAttribute("aria-checked", on ? "true" : "false");
+  }
+
+  function renderAutostart() {
+    const card = $("autostartCard");
+    if (!card) return;
+    if (!autostart || !autostart.supported) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    const on = !!autostart.enabled;
+    const autoProtect = autostart.autoProtectOnBoot !== false;
+    $("autostartToggle").setAttribute("aria-checked", on ? "true" : "false");
+    $("autostartSub").hidden = !on;
+    $("autoProtectToggle").setAttribute("aria-checked", autoProtect ? "true" : "false");
+
+    const hint = $("autostartHint");
+    if (on) {
+      if (autoProtect && autostart.needsAdminOnBoot) {
+        hint.textContent = "자동 실행 시 가장 강력한 설정('둘 다' · '강력' · 시스템 프록시)이 선택돼요. macOS에서는 로그인 후 Touch ID 또는 관리자 암호 확인이 1회 필요해요.";
+      } else if (autoProtect) {
+        hint.textContent = "로그인하면 트레이에서 가장 강력한 설정('둘 다' · '강력' · 시스템 프록시)으로 바로 보호를 시작해요.";
+      } else {
+        hint.textContent = "자동 실행 시 가장 강력한 설정('둘 다' · '강력' · 시스템 프록시)이 미리 선택된 상태로 창이 열려요.";
+      }
+      hint.hidden = false;
+    } else {
+      hint.textContent = "";
+      hint.hidden = true;
+    }
+
+    const notice = $("autostartNotice");
+    if (autostart.notice) {
+      notice.textContent = autostart.notice;
+      notice.hidden = false;
+    } else {
+      notice.textContent = "";
+      notice.hidden = true;
+    }
   }
 
   function renderConn() {
@@ -276,6 +327,12 @@
       ui = res.config || ui;
       showWarnings(res.warnings);
       clearError();
+      if (app.GetAutostart) {
+        try {
+          autostart = await app.GetAutostart();
+          renderAutostart();
+        } catch (_) { /* ignore */ }
+      }
       return true;
     } catch (e) {
       showError(String(e.message || e));
@@ -355,6 +412,41 @@
     ui.setSystemProxy = ui.setSystemProxy === false; // off -> on, otherwise -> off
     renderSysProxy();
     await persist();
+  }
+
+  async function toggleAutostart() {
+    if (!autostart || !app.SetAutostart) return;
+    const sw = $("autostartToggle");
+    const next = !autostart.enabled;
+    sw.disabled = true;
+    try {
+      autostart = await app.SetAutostart(next);
+      renderAutostart();
+      toast(autostart.enabled ? "컴퓨터 시작 시 자동 실행을 켰어요" : "컴퓨터 시작 시 자동 실행을 껐어요");
+    } catch (e) {
+      if (app.GetAutostart) {
+        try { autostart = await app.GetAutostart(); } catch (_) { /* keep prior */ }
+      }
+      renderAutostart();
+      showSysProxyNotice(String(e.message || e), "자동 실행 안내");
+    } finally {
+      sw.disabled = false;
+    }
+  }
+
+  async function toggleAutoProtect() {
+    if (!autostart || !app.SetAutoProtectOnBoot) return;
+    const sw = $("autoProtectToggle");
+    const next = autostart.autoProtectOnBoot === false;
+    sw.disabled = true;
+    try {
+      autostart = await app.SetAutoProtectOnBoot(next);
+      renderAutostart();
+    } catch (e) {
+      showSysProxyNotice(String(e.message || e), "자동 실행 안내");
+    } finally {
+      sw.disabled = false;
+    }
   }
 
   async function selectFrag(frag) {
@@ -444,6 +536,8 @@
 
     $("sniToggle").addEventListener("click", toggleSNI);
     $("sysProxyToggle").addEventListener("click", toggleSysProxy);
+    $("autostartToggle").addEventListener("click", toggleAutostart);
+    $("autoProtectToggle").addEventListener("click", toggleAutoProtect);
     document.querySelectorAll("#sniMethods .chip").forEach((c) => {
       c.addEventListener("click", () => selectFrag(c.dataset.frag));
     });
@@ -506,6 +600,17 @@
       rt.EventsOn("sysproxy:restored", (m) => { clearSysProxyNotice(); toast(m || "시스템 프록시를 원래대로 되돌렸어요"); });
       rt.EventsOn("sysproxy:error", (m) => showSysProxyNotice(m || "시스템 프록시 설정에 실패했어요. 아래 주소를 복사해 직접 넣어 주세요."));
       rt.EventsOn("sysproxy:conflict", (m) => showSysProxyNotice(m || "다른 로컬 프록시와 충돌해 자동 설정을 건너뛰었어요"));
+      rt.EventsOn("status:changed", (st) => {
+        if (!st) return;
+        lastState = st;
+        running = !!st.running;
+        if (st.mode) mode = st.mode;
+        render();
+        notifyFallback();
+      });
+      rt.EventsOn("autostart:error", (m) => {
+        if (m) showSysProxyNotice(String(m), "자동 실행 안내");
+      });
     }
   }
 
@@ -530,13 +635,26 @@
           if (card) card.hidden = !supported;
         } catch (e) { /* older backend: leave the card visible */ }
       }
+      if (app.GetAutostart) {
+        try {
+          autostart = await app.GetAutostart();
+          if (!st.mode && autostart && autostart.initialMode) {
+            mode = autostart.initialMode;
+          }
+        } catch (e) { /* older backend: leave card hidden */ }
+      }
       // Anything that went wrong before the UI existed (a failed cleanup of a
       // previous run's OS proxy) is parked on the backend, since an event emitted
       // during Startup would have had no listener yet.
       if (app.StartupNotice) {
         try {
           const notice = await app.StartupNotice();
-          if (notice) showSysProxyNotice(notice);
+          if (notice) {
+            const title = notice.includes("자동 실행") && !notice.includes("이전 실행")
+              ? "자동 실행 안내"
+              : "시스템 프록시 자동 설정 안내";
+            showSysProxyNotice(notice, title);
+          }
         } catch (e) { /* older backend: nothing parked */ }
       }
     } catch (e) {

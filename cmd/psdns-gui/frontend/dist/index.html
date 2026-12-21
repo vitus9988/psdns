@@ -32,7 +32,7 @@
       <section id="sysProxyBanner" class="banner banner--warn" role="alert" hidden>
         <div class="banner__icon" aria-hidden="true">!</div>
         <div class="banner__text">
-          <div class="banner__title">시스템 프록시 자동 설정 안내</div>
+          <div id="sysProxyBannerTitle" class="banner__title">시스템 프록시 자동 설정 안내</div>
           <div id="sysProxyBannerSub" class="banner__sub"></div>
         </div>
         <button id="sysProxyBannerClose" class="btn btn--ghost btn--sm" type="button" aria-label="안내 닫기">닫기</button>
@@ -112,6 +112,34 @@
             <span class="switch__knob"></span>
           </button>
         </div>
+      </section>
+
+      <!-- Login autostart -->
+      <section id="autostartCard" class="card" hidden>
+        <div class="card__label">시작 설정</div>
+        <div class="row">
+          <div class="row__text">
+            <div class="row__title">컴퓨터 시작 시 자동 실행</div>
+            <div class="row__desc">컴퓨터를 켜고 로그인하면 psdns가 자동으로 실행돼요</div>
+          </div>
+          <button id="autostartToggle" class="switch" role="switch" aria-checked="false" type="button">
+            <span class="switch__knob"></span>
+          </button>
+        </div>
+        <div id="autostartSub" hidden>
+          <div class="divider"></div>
+          <div class="row">
+            <div class="row__text">
+              <div class="row__title">자동 실행 시 바로 보호 시작</div>
+              <div class="row__desc">트레이로 조용히 켜지고 가장 강력한 설정(둘 다 · 강력 · 시스템 프록시)으로 바로 보호해요</div>
+            </div>
+            <button id="autoProtectToggle" class="switch" role="switch" aria-checked="true" type="button">
+              <span class="switch__knob"></span>
+            </button>
+          </div>
+        </div>
+        <p id="autostartHint" class="hint" hidden></p>
+        <p id="autostartNotice" class="hint hint--warn" hidden></p>
       </section>
 
       <!-- ⑤ Connection address -->

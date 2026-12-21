@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 
+	"github.com/vitus9988/psdns/internal/autostart"
 	"github.com/vitus9988/psdns/internal/gui"
 	"github.com/vitus9988/psdns/internal/privhelper"
 	"github.com/vitus9988/psdns/internal/relaunch"
@@ -48,7 +49,10 @@ func run(args []string) error {
 	if handled, err := privhelper.Run(args); handled {
 		return err
 	}
-	return wails.Run(appOptions(gui.NewApp(displayVersion())))
+	app := gui.NewAppWithOptions(displayVersion(), gui.Options{
+		AutostartLaunch: autostart.HasLaunchFlag(args),
+	})
+	return wails.Run(appOptions(app))
 }
 
 // displayVersion returns the version to show in the UI. selfupdate.Version is
@@ -70,9 +74,11 @@ func appOptions(app *gui.App) *options.App {
 		Height:           860,
 		MinWidth:         380,
 		MinHeight:        600,
+		StartHidden:      app.ShouldStartHidden(),
 		BackgroundColour: &options.RGBA{R: 249, G: 250, B: 251, A: 255},
 		AssetServer:      &assetserver.Options{Assets: assets},
 		OnStartup:        app.Startup,
+		OnDomReady:       app.DomReady,
 		OnShutdown:       app.Shutdown,
 		OnBeforeClose:    app.BeforeClose,
 		Bind:             []interface{}{app},

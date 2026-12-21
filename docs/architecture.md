@@ -17,6 +17,7 @@ internal/supervisor 서버 start/stop 오케스트레이션 (GUI가 구동)
 internal/gui        Wails 바인딩 (App 메서드·트레이/닫기 동작, 프런트엔드가 호출)
 internal/uiconfig   GUI 설정 DTO ↔ config 변환·검증
 internal/sysproxy   시스템 웹 프록시 자동 설정/복원 (GUI 전용, OS별)
+internal/autostart  OS 로그인 자동 실행 등록/조회/경로 동기화 (GUI 전용, OS별)
 internal/selfupdate GitHub Releases 자동 업데이트 (확인·검증·교체)
 internal/relaunch   GUI 업데이트 후 재실행 핸드오프
 docs/               설계 문서 (구조·릴리즈·측정·우회 전략 로드맵)
@@ -51,6 +52,7 @@ flowchart TD
         SUP["internal/supervisor<br/>start/stop 오케스트레이션"]
         UICONF["internal/uiconfig<br/>UI DTO ↔ config"]
         SYSPROXY["internal/sysproxy<br/>OS 웹 프록시 설정/복원"]
+        AUTOSTART["internal/autostart<br/>OS 로그인 자동 실행"]
         RELAUNCH["internal/relaunch<br/>업데이트 후 재실행"]
     end
 
@@ -60,11 +62,13 @@ flowchart TD
     CLI --> DOH
     CLI --> SELFUP
     GUIBIN --> GUI
+    GUIBIN --> AUTOSTART
     GUIBIN --> RELAUNCH
     GUIBIN --> SELFUP
     GUI --> SUP
     GUI --> UICONF
     GUI --> SYSPROXY
+    GUI --> AUTOSTART
     GUI --> SELFUP
     GUI --> RELAUNCH
     SUP --> DNSSRV
