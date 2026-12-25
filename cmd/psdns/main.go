@@ -95,13 +95,12 @@ func bindCommon(fs *flag.FlagSet) (*config.Config, *string, *string) {
 }
 
 func setFrag(c *config.Config, s string) error {
-	switch config.FragStrategy(s) {
-	case config.FragNone, config.FragSplit, config.FragTLSRecord:
-		c.Frag = config.FragStrategy(s)
-		return nil
-	default:
+	f := config.FragStrategy(s)
+	if !f.Valid() {
 		return fmt.Errorf("invalid -frag %q (want none|split|tls-record)", s)
 	}
+	c.Frag = f
+	return nil
 }
 
 // finalize validates the parsed common flags: the fragmentation strategy and
@@ -130,15 +129,16 @@ func finalize(c *config.Config, fragStr, fallbacksStr string) error {
 // microseconds to tens of milliseconds; a huge value (e.g. "1h") is a mistake
 // that would stall every connection (see config.MaxFragDelay).
 func checkFragDelay(d time.Duration) error {
-	if d < 0 || d > config.MaxFragDelay {
-		return fmt.Errorf("invalid -frag-delay %v (want 0–%v)", d, config.MaxFragDelay)
-	}
-	return nil
+	return checkDurationRange("-frag-delay", d, config.MaxFragDelay)
 }
 
 func checkDoHHedgeDelay(d time.Duration) error {
-	if d < 0 || d > config.MaxDoHHedgeDelay {
-		return fmt.Errorf("invalid -doh-hedge-delay %v (want 0–%v)", d, config.MaxDoHHedgeDelay)
+	return checkDurationRange("-doh-hedge-delay", d, config.MaxDoHHedgeDelay)
+}
+
+func checkDurationRange(flagName string, d, max time.Duration) error {
+	if d < 0 || d > max {
+		return fmt.Errorf("invalid %s %v (want 0–%v)", flagName, d, max)
 	}
 	return nil
 }
@@ -219,13 +219,8 @@ func runProxy(args []string) {
 	hp := proxy.NewHTTP(res, *c)
 	sp := proxy.NewSOCKS(res, *c)
 
-	errCh := make(chan error, 2)
-	go func() { errCh <- hp.ListenAndServe() }()
-	go func() { errCh <- sp.ListenAndServe() }()
-	go onSignal(func() { _ = hp.Close(); _ = sp.Close() })
 	log.Printf("psdns proxy: HTTP %s | SOCKS5 %s | frag=%s -> DoH %s", c.ProxyListen, c.SocksListen, c.Frag, dohSummary(c))
-	go notifyUpdate()
-	logFatal(<-errCh)
+	serveUntilFatal(func() { _ = hp.Close(); _ = sp.Close() }, true, hp.ListenAndServe, sp.ListenAndServe)
 }
 
 func runAll(args []string) {
@@ -247,13 +242,19 @@ func runAll(args []string) {
 	hp := proxy.NewHTTP(res, *c)
 	sp := proxy.NewSOCKS(res, *c)
 
-	errCh := make(chan error, 3)
-	go func() { errCh <- dsrv.ListenAndServe() }()
-	go func() { errCh <- hp.ListenAndServe() }()
-	go func() { errCh <- sp.ListenAndServe() }()
-	go onSignal(func() { _ = dsrv.Shutdown(); _ = hp.Close(); _ = sp.Close() })
 	log.Printf("psdns run: DNS %s | HTTP %s | SOCKS5 %s | frag=%s -> DoH %s", c.DNSListen, c.ProxyListen, c.SocksListen, c.Frag, dohSummary(c))
-	go notifyUpdate()
+	serveUntilFatal(func() { _ = dsrv.Shutdown(); _ = hp.Close(); _ = sp.Close() }, true, dsrv.ListenAndServe, hp.ListenAndServe, sp.ListenAndServe)
+}
+
+func serveUntilFatal(stop func(), notify bool, runners ...func() error) {
+	errCh := make(chan error, len(runners))
+	for _, run := range runners {
+		go func(fn func() error) { errCh <- fn() }(run)
+	}
+	go onSignal(stop)
+	if notify {
+		go notifyUpdate()
+	}
 	logFatal(<-errCh)
 }
 

@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bufio"
-	"context"
 	"encoding/binary"
 	"io"
 	"log"
@@ -43,56 +42,13 @@ func (p *SOCKSProxy) ListenAndServe() error {
 
 func (p *SOCKSProxy) handle(client net.Conn) {
 	br := bufio.NewReader(client)
-
-	// Greeting: VER, NMETHODS, METHODS...
-	ver, err := br.ReadByte()
-	if err != nil || ver != 0x05 {
-		_ = client.Close()
-		return
-	}
-	nMethods, err := br.ReadByte()
-	if err != nil {
-		_ = client.Close()
-		return
-	}
-	if _, err := io.CopyN(io.Discard, br, int64(nMethods)); err != nil {
-		_ = client.Close()
-		return
-	}
-	// Select "no authentication required".
-	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
-		_ = client.Close()
-		return
-	}
-
-	// Request: VER, CMD, RSV, ATYP, ADDR, PORT
-	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(br, hdr); err != nil {
-		_ = client.Close()
-		return
-	}
-	if hdr[0] != 0x05 || hdr[1] != 0x01 { // CONNECT only
-		reply(client, 0x07) // command not supported
-		_ = client.Close()
-		return
-	}
-
-	host, ok := readAddr(br, hdr[3])
+	host, port, ok := socksHandshake(client, br)
 	if !ok {
-		reply(client, 0x08) // address type not supported
 		_ = client.Close()
 		return
 	}
-	portBuf := make([]byte, 2)
-	if _, err := io.ReadFull(br, portBuf); err != nil {
-		_ = client.Close()
-		return
-	}
-	port := strconv.Itoa(int(binary.BigEndian.Uint16(portBuf)))
 
-	ctx, cancel := context.WithTimeout(context.Background(), p.cfg.Timeout)
-	upstream, err := dialUpstream(ctx, p.res, host, port, p.cfg.Timeout)
-	cancel()
+	upstream, err := dialUpstreamTimeout(p.res, host, port, p.cfg.Timeout)
 	if err != nil {
 		log.Printf("socks: dial %s:%s failed: %v", host, port, err)
 		reply(client, 0x05) // connection refused
@@ -101,12 +57,52 @@ func (p *SOCKSProxy) handle(client net.Conn) {
 	}
 
 	reply(client, 0x00) // succeeded
-	redial := func() (net.Conn, error) {
-		rctx, rcancel := context.WithTimeout(context.Background(), p.cfg.Timeout)
-		defer rcancel()
-		return dialUpstream(rctx, p.res, host, port, p.cfg.Timeout)
-	}
+	redial := upstreamRedialer(p.res, host, port, p.cfg.Timeout)
 	relayWithFallback(br, client, upstream, host, p.cfg, p.fragCache, redial)
+}
+
+// socksHandshake completes the SOCKS5 no-auth greeting and CONNECT request
+// header, returning the requested target host and port. On failure it writes
+// the appropriate SOCKS5 error reply (when applicable) and returns ok=false.
+func socksHandshake(client net.Conn, br *bufio.Reader) (host, port string, ok bool) {
+	// Greeting: VER, NMETHODS, METHODS...
+	ver, err := br.ReadByte()
+	if err != nil || ver != 0x05 {
+		return "", "", false
+	}
+	nMethods, err := br.ReadByte()
+	if err != nil {
+		return "", "", false
+	}
+	if _, err := io.CopyN(io.Discard, br, int64(nMethods)); err != nil {
+		return "", "", false
+	}
+	// Select "no authentication required".
+	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+		return "", "", false
+	}
+
+	// Request: VER, CMD, RSV, ATYP, ADDR, PORT
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(br, hdr); err != nil {
+		return "", "", false
+	}
+	if hdr[0] != 0x05 || hdr[1] != 0x01 { // CONNECT only
+		reply(client, 0x07) // command not supported
+		return "", "", false
+	}
+
+	host, ok = readAddr(br, hdr[3])
+	if !ok {
+		reply(client, 0x08) // address type not supported
+		return "", "", false
+	}
+	portBuf := make([]byte, 2)
+	if _, err := io.ReadFull(br, portBuf); err != nil {
+		return "", "", false
+	}
+	port = strconv.Itoa(int(binary.BigEndian.Uint16(portBuf)))
+	return host, port, true
 }
 
 // readAddr reads a SOCKS5 address of the given ATYP and returns it as a host

@@ -62,10 +62,10 @@ func TestCheapAccessors(t *testing.T) {
 	a.emitSysProxy("test", "nothing should be emitted")
 
 	// friendlyStartErr's three branches.
-	if got := friendlyStartErr(supervisor.ErrAlreadyRunning); got.Error() != "이미 켜져 있어요." {
+	if got := friendlyStartErr(supervisor.ErrAlreadyRunning); got.Error() != "이미 켜져 있어요" {
 		t.Fatalf("already-running message = %q", got.Error())
 	}
-	if got := friendlyStartErr(supervisor.ErrInvalidMode); got.Error() != "알 수 없는 모드예요." {
+	if got := friendlyStartErr(supervisor.ErrInvalidMode); got.Error() != "알 수 없는 모드예요" {
 		t.Fatalf("invalid-mode message = %q", got.Error())
 	}
 	sentinel := errors.New("some other failure")

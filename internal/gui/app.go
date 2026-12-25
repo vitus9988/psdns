@@ -6,18 +6,11 @@ package gui
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,11 +20,9 @@ import (
 	"github.com/vitus9988/psdns/internal/autostart"
 	"github.com/vitus9988/psdns/internal/config"
 	"github.com/vitus9988/psdns/internal/privhelper"
-	"github.com/vitus9988/psdns/internal/relaunch"
 	"github.com/vitus9988/psdns/internal/selfupdate"
 	"github.com/vitus9988/psdns/internal/supervisor"
 	"github.com/vitus9988/psdns/internal/sysproxy"
-	"github.com/vitus9988/psdns/internal/uiconfig"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -92,17 +83,6 @@ type Options struct {
 	// AutostartLaunch is true when cmd/psdns-gui was launched with
 	// autostart.LaunchFlag (--autostart) by the OS login manager.
 	AutostartLaunch bool
-}
-
-// AutostartState is the frontend view of OS login-item and boot preferences.
-type AutostartState struct {
-	Supported         bool   `json:"supported"`
-	Enabled           bool   `json:"enabled"`
-	BlockedByOS       bool   `json:"blockedByOs"`
-	AutoProtectOnBoot bool   `json:"autoProtectOnBoot"`
-	InitialMode       string `json:"initialMode"`
-	NeedsAdminOnBoot  bool   `json:"needsAdminOnBoot"`
-	Notice            string `json:"notice,omitempty"`
 }
 
 // App is the object bound to the Wails frontend.
@@ -207,12 +187,11 @@ func NewAppWithOptions(version string, opts Options) *App {
 	}
 }
 
-// ShouldStartHidden reports whether the window should start hidden in the tray.
-// Only OS login autostart launches with auto-protect enabled start hidden;
-// manual launches and autostart-without-auto-protect open visibly.
-func (a *App) ShouldStartHidden() bool {
-	return a.autostartLaunch && a.autoProtectEnabled()
-}
+// Version returns the GUI build version.
+func (a *App) Version() string { return a.version }
+
+// GetStatus returns the current runtime status.
+func (a *App) GetStatus() supervisor.State { return a.sup.Status() }
 
 // DomReady is wired to options.App.OnDomReady. On Linux, Wails v2.12 runs
 // gtk_widget_show_all after StartHidden's Hide(), so hide once more if the
@@ -312,7 +291,7 @@ func (a *App) Shutdown(ctx context.Context) {
 	a.teardownServers()
 	a.stopTray()
 	a.releaseInstanceLock()
-	a.setRuntimeContext(nil)
+	a.clearRuntimeContext()
 }
 
 // OnSecondInstance brings the existing window to the front when the user
@@ -336,370 +315,6 @@ func (a *App) revealWindow(ctx context.Context) {
 	wailsShow(ctx)
 }
 
-func (a *App) backgroundCheck(ctx context.Context) {
-	res, err := a.updater.Check(ctx, false)
-	if err != nil || !res.Newer {
-		return // offline, rate-limited, cancelled, or already up to date: stay quiet
-	}
-	if ctx := a.runtimeContext(); ctx != nil {
-		wailsEventsEmit(ctx, "update:available", res)
-	}
-}
-
-// Version returns the GUI build version.
-func (a *App) Version() string { return a.version }
-
-// GetStatus returns the current runtime status.
-func (a *App) GetStatus() supervisor.State { return a.sup.Status() }
-
-// Start brings up the servers for mode ("proxy"|"resolve"|"run"). On a caller
-// error (already running, invalid mode, bad config) the promise rejects with a
-// friendly message. A partial bind failure resolves normally and arrives in the
-// State's Listeners[].Err, so the UI can report "some listeners failed" while
-// the rest keep working — but when *nothing* came up the servers are stopped
-// again and the error is returned, so the UI does not show a running session
-// that is bound to nothing (which is how a duplicate instance fighting over :53
-// looked like a successful start).
-func (a *App) Start(mode string) (supervisor.State, error) {
-	st, _, err := a.startWithContext(context.Background(), mode)
-	return st, err
-}
-
-func (a *App) startWithContext(parentCtx context.Context, mode string) (supervisor.State, bool, error) {
-	if a.secondInstance.Load() {
-		return a.sup.Status(), false, errors.New("이미 다른 psdns 가 실행 중이에요. 그 창에서 켜 주세요.")
-	}
-	m := supervisor.Mode(mode)
-	if !m.Valid() {
-		return a.sup.Status(), false, friendlyStartErr(supervisor.ErrInvalidMode)
-	}
-	if a.sup.Status().Running {
-		return a.sup.Status(), false, friendlyStartErr(supervisor.ErrAlreadyRunning)
-	}
-
-	// On macOS, binding a privileged DNS port (<1024, e.g. :53) requires root.
-	// Prompt once BEFORE starting servers so the single helper session serves
-	// both :53 DNS and elevated networksetup calls with zero prompts on Stop.
-	if needsPrivHelper(m, a.sup.Config()) {
-		ctx, cancel := context.WithTimeout(parentCtx, privAuthTimeout)
-		sess, err := privhelperStart(ctx)
-		cancel()
-		if err != nil {
-			return a.sup.Status(), false, friendlyPrivErr(err)
-		}
-		a.sysproxyMu.Lock()
-		if a.quitting.Load() || parentCtx.Err() != nil {
-			a.sysproxyMu.Unlock()
-			_ = sess.Close()
-			return a.sup.Status(), false, errors.New("앱을 종료하는 중이에요.")
-		}
-		a.closePrivSessionLocked()
-		a.privSess = sess
-		a.sup.SetDNSBackend(sess)
-		a.sysproxyMu.Unlock()
-	}
-
-	if err := a.sup.Start(m); err != nil {
-		a.clearPrivSession()
-		return a.sup.Status(), false, friendlyStartErr(err)
-	}
-	st := a.sup.WaitSettled(settleDelay)
-	if msg, allFailed := allListenersFailed(st); allFailed {
-		a.sysproxyMu.Lock()
-		_ = a.sup.Stop()
-		a.sup.SetDNSBackend(nil)
-		a.closePrivSessionLocked()
-		a.sysproxyMu.Unlock()
-		return a.sup.Status(), false, errors.New(msg)
-	}
-	sysProxyProblem := a.maybeApplySystemProxy(st)
-	return st, sysProxyProblem, nil
-}
-
-// autoStartProtection brings up the strongest bypass preset after a login
-// autostart. On any failure, partial listener failure, or system-proxy
-// conflict/error, it reveals the hidden window so problems are never silent.
-func (a *App) autoStartProtection(ctx context.Context) {
-	defer a.autoStartWG.Done()
-	if a.quitting.Load() || ctx.Err() != nil {
-		return
-	}
-	mode := a.initialMode
-	if !mode.Valid() {
-		mode = supervisor.ModeRun
-	}
-	st, sysProxyProblem, err := a.startWithContext(ctx, string(mode))
-	if a.quitting.Load() || ctx.Err() != nil {
-		return
-	}
-	if err != nil {
-		msg := "자동 실행 시 보호를 시작하지 못했어요: " + err.Error()
-		a.notifyAutoStartProblem(msg)
-		a.emitStatusChanged(st)
-		if rctx := a.runtimeContext(); rctx != nil {
-			a.revealWindow(rctx)
-		}
-		return
-	}
-	a.emitStatusChanged(st)
-	if hasFailedListener(st) || sysProxyProblem {
-		if rctx := a.runtimeContext(); rctx != nil {
-			a.revealWindow(rctx)
-		}
-	}
-}
-
-func hasFailedListener(st supervisor.State) bool {
-	for _, l := range st.Listeners {
-		if !l.Up || l.Err != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// needsPrivHelper reports whether starting mode with cfg should elevate via
-// the macOS session helper (darwin non-root + DNS mode on a port < 1024).
-func needsPrivHelper(mode supervisor.Mode, cfg config.Config) bool {
-	if !privhelperSupported() {
-		return false
-	}
-	if mode != supervisor.ModeRun && mode != supervisor.ModeResolve {
-		return false
-	}
-	return isPrivilegedPort(cfg.DNSListen)
-}
-
-func isPrivilegedPort(addr string) bool {
-	_, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	p, err := strconv.Atoi(portStr)
-	if err != nil {
-		return false
-	}
-	return p > 0 && p < 1024
-}
-
-func (a *App) clearPrivSession() {
-	a.sysproxyMu.Lock()
-	if a.sup != nil {
-		a.sup.SetDNSBackend(nil)
-	}
-	a.closePrivSessionLocked()
-	a.sysproxyMu.Unlock()
-}
-
-func (a *App) closePrivSessionLocked() {
-	if a.privSess == nil {
-		return
-	}
-	if err := a.privSess.Close(); err != nil {
-		log.Printf("gui: privhelper close: %v", err)
-	}
-	a.privSess = nil
-}
-
-// teardownServers restores OS proxy settings, stops running servers (releasing
-// :53 while the helper is still alive), and closes any active helper session.
-func (a *App) teardownServers() {
-	a.sysproxyMu.Lock()
-	a.restoreSystemProxyLocked()
-	if a.sup != nil {
-		if err := a.sup.Stop(); err != nil && !errors.Is(err, supervisor.ErrNotRunning) {
-			log.Printf("gui: server shutdown: %v", err)
-		}
-		a.sup.SetDNSBackend(nil)
-	}
-	a.closePrivSessionLocked()
-	a.sysproxyMu.Unlock()
-}
-
-// allListenersFailed reports whether every listener of a just-started session is
-// down, and returns the reasons (already friendly, from classifyBindErr) to show.
-// A session with no listeners at all is not treated as failed — that is not a
-// state Start produces, and guessing would turn an unknown into a false error.
-func allListenersFailed(st supervisor.State) (string, bool) {
-	if len(st.Listeners) == 0 {
-		return "", false
-	}
-	var msgs []string
-	for _, l := range st.Listeners {
-		if l.Up {
-			return "", false
-		}
-		if l.Err != "" {
-			msgs = append(msgs, l.Err)
-		}
-	}
-	if len(msgs) == 0 {
-		msgs = append(msgs, "서버를 시작하지 못했어요.")
-	}
-	return strings.Join(msgs, "\n"), true
-}
-
-// Stop tears down all servers. The system proxy is restored before the servers
-// go down so the OS is never left pointing at a closing listener. The restore
-// and the server teardown happen under sysproxyMu so they cannot interleave with
-// a maybeApplySystemProxy from a racing Start (Wails may dispatch Start and Stop
-// on separate goroutines): either the apply runs first and this restore undoes
-// it, or this teardown runs first and the apply sees Running==false and skips.
-func (a *App) Stop() (supervisor.State, error) {
-	a.sysproxyMu.Lock()
-	a.restoreSystemProxyLocked()
-	err := a.sup.Stop()
-	if a.sup != nil {
-		a.sup.SetDNSBackend(nil)
-	}
-	a.closePrivSessionLocked()
-	a.sysproxyMu.Unlock()
-	if err != nil {
-		return a.sup.Status(), friendlyStopErr(err)
-	}
-	return a.sup.Status(), nil
-}
-
-// maybeApplySystemProxy points the OS web proxy at the live HTTP proxy when the
-// user has the option enabled and an HTTP listener actually came up. Resolve mode
-// has no HTTP listener, so it is naturally skipped. Failure is non-fatal —
-// protection still works for apps pointed at the proxy by hand — so it only
-// surfaces a banner/toast and reports problem=true so a hidden autostart launch
-// knows to reveal the window.
-func (a *App) maybeApplySystemProxy(st supervisor.State) (problem bool) {
-	if !a.sup.Config().SetSystemProxy {
-		return false
-	}
-	if !sysproxySupported() {
-		return false // no OS automation on this platform; the UI hides the toggle, so stay silent
-	}
-	var httpAddr string
-	for _, l := range st.Listeners {
-		if l.Kind == supervisor.KindHTTP && l.Up {
-			httpAddr = l.Addr // actual bound address, port fallback included
-			break
-		}
-	}
-	if httpAddr == "" {
-		return false // resolve mode, or the HTTP listener failed to bind
-	}
-	s, err := sysproxy.FromAddr(httpAddr, sysproxy.BypassWith(a.sup.Config().ProxyBypass))
-	if err != nil {
-		return false
-	}
-	a.sysproxyMu.Lock()
-	defer a.sysproxyMu.Unlock()
-	// Guard the Start/Stop race: Wails may dispatch a Stop on another goroutine
-	// during Start's settle delay. Stop takes sysproxyMu across its server
-	// teardown, so if it already ran, the servers are down by now — applying would
-	// point the OS proxy at a dead listener that this session would never restore
-	// (Stop's restore already ran and found nothing owed). Re-check under the lock.
-	if !a.sup.Status().Running {
-		return false
-	}
-	// Don't silently clobber another local filtering proxy (e.g. AdGuard): if the
-	// OS already routes web traffic through a *different* loopback proxy that is
-	// actually accepting connections, applying would route around its filtering
-	// (its ad-blocking would stop working while psdns is on), so warn and skip.
-	// No backup is written and sysproxyOn stays false, so Stop/RecoverStale
-	// remain no-ops (no dead-proxy risk). A dead loopback entry is not worth
-	// protecting — it is the leftover of a crashed run (often our own, after a
-	// port fallback moved us off its port) and is taken over; Apply's capture
-	// hygiene keeps that dead state out of the backup. A detection error is
-	// fail-open — Apply's own capture would surface the same failure. The user
-	// can turn off that app or the auto-set toggle and set psdns by hand.
-	if cur, derr := sysproxyCurrent(); derr == nil && cur.ConflictsWith(s.Host, s.Port) &&
-		sysproxyAlive(cur.Host, cur.Port, sysproxy.ProbeTimeout) {
-		a.emitSysProxy("conflict", fmt.Sprintf(
-			"다른 로컬 프록시(%s)가 시스템 프록시로 설정돼 있어 자동 설정을 건너뛰었어요. "+
-				"그 앱(예: AdGuard)을 끄거나, '시스템 프록시 자동 설정'을 끄고 아래 주소를 직접 넣어 주세요.",
-			net.JoinHostPort(cur.Host, strconv.Itoa(cur.Port))))
-		return true
-	}
-	// Mark the restore as owed before Apply touches the OS: Apply writes its
-	// backup first, so a partial apply failure (e.g. macOS admin refusal mid-way)
-	// must still be undone by this session's Stop/Shutdown, not left only for the
-	// next launch's RecoverStale.
-	a.sysproxyOn = true
-	var (
-		touched bool
-	)
-	if a.privSess != nil {
-		touched, err = sysproxyApplyWithOps(s, a.privSess)
-	} else {
-		touched, err = sysproxyApply(s)
-	}
-	if !touched {
-		// Apply gave up before changing anything (it could not snapshot or save the
-		// previous state), so this session owes no restore. Clearing the flag again
-		// matters: with it set and no backup on disk, the restore path would fall
-		// through to DisableApplied and switch off whatever proxy the user already
-		// had — one we never touched.
-		a.sysproxyOn = false
-	}
-	if err != nil {
-		a.emitSysProxy("error", "시스템 프록시 자동 설정에 실패했어요. 아래 주소를 복사해 브라우저에 직접 넣어 주세요.")
-		return true
-	}
-	a.emitSysProxy("applied", "시스템 프록시를 자동으로 맞췄어요")
-	return false
-}
-
-// restoreSystemProxy puts the OS proxy back if we changed it. The mutex + flag
-// make the Stop→Shutdown double call restore exactly once; on failure the flag
-// stays set so a later call retries (and the on-disk backup lets the next launch
-// recover as a final backstop).
-func (a *App) restoreSystemProxy() {
-	a.sysproxyMu.Lock()
-	defer a.sysproxyMu.Unlock()
-	a.restoreSystemProxyLocked()
-}
-
-// restoreSystemProxyLocked is the body of restoreSystemProxy; the caller must
-// already hold sysproxyMu. Stop calls this directly so the restore and the
-// server teardown stay in one critical section (see Stop).
-func (a *App) restoreSystemProxyLocked() {
-	if !a.sysproxyOn {
-		return
-	}
-	var (
-		restored bool
-		err      error
-	)
-	if a.privSess != nil {
-		restored, err = sysproxyRestoreWithOps(a.privSess)
-	} else {
-		restored, err = sysproxyRestore()
-	}
-	if err != nil {
-		a.emitSysProxy("error", "시스템 프록시를 원래대로 되돌리지 못했어요. 네트워크 설정을 확인해 주세요.")
-		return
-	}
-	if !restored {
-		// We applied (sysproxyOn) but the snapshot is gone — deleted as corrupt,
-		// removed by a cleanup tool, or consumed by a duplicate instance. Treating
-		// that as success is what used to leave the OS pointed at a listener that
-		// is about to close, with no backup left for the next launch to recover
-		// from, i.e. an internet outage the user has to fix by hand. We cannot
-		// reproduce their previous setting, but we can stop routing through us.
-		var derr error
-		if a.privSess != nil {
-			derr = sysproxyDisableWithOps(a.privSess)
-		} else {
-			derr = sysproxyDisable()
-		}
-		if derr != nil {
-			a.emitSysProxy("error", "시스템 프록시 원복 정보가 사라져 자동 복원에 실패했어요. OS 설정에서 프록시를 직접 꺼 주세요.")
-			return
-		}
-		a.sysproxyOn = false
-		a.emitSysProxy("restored", "원복 정보가 사라져 시스템 프록시를 껐어요. 이전에 쓰던 프록시가 있었다면 다시 지정해 주세요.")
-		return
-	}
-	a.sysproxyOn = false
-	a.emitSysProxy("restored", "시스템 프록시를 원래대로 되돌렸어요")
-}
-
 // StartupNotice returns a message about something that went wrong before the UI
 // existed (currently: stale system-proxy cleanup failed), and clears it so it is
 // shown once. The frontend polls this during init instead of listening for an
@@ -716,28 +331,20 @@ func (a *App) StartupNotice() string {
 
 func (a *App) setStartupNotice(msg string) {
 	a.ctxMu.Lock()
-	if a.startupNotice == "" {
-		a.startupNotice = msg
-	} else if msg != "" && !strings.Contains(a.startupNotice, msg) {
-		a.startupNotice += "\n" + msg
-	}
+	a.appendStartupNoticeLocked(msg)
 	a.ctxMu.Unlock()
 }
 
-func (a *App) notifyAutoStartProblem(msg string) {
-	a.ctxMu.Lock()
-	ready := a.uiReady
-	ctx := a.ctx
-	if !ready {
-		if a.startupNotice == "" {
-			a.startupNotice = msg
-		} else if msg != "" && !strings.Contains(a.startupNotice, msg) {
-			a.startupNotice += "\n" + msg
-		}
+// appendStartupNoticeLocked appends msg to startupNotice without duplicates.
+// Caller must hold a.ctxMu.
+func (a *App) appendStartupNoticeLocked(msg string) {
+	if msg == "" {
+		return
 	}
-	a.ctxMu.Unlock()
-	if ctx != nil {
-		wailsEventsEmit(ctx, "autostart:error", msg)
+	if a.startupNotice == "" {
+		a.startupNotice = msg
+	} else if !strings.Contains(a.startupNotice, msg) {
+		a.startupNotice += "\n" + msg
 	}
 }
 
@@ -745,224 +352,6 @@ func (a *App) emitStatusChanged(st supervisor.State) {
 	if ctx := a.runtimeContext(); ctx != nil {
 		wailsEventsEmit(ctx, "status:changed", st)
 	}
-}
-
-// GetAutostart reports OS login-item status and boot auto-protect preferences.
-func (a *App) GetAutostart() AutostartState {
-	initialMode := a.initialMode
-	if !initialMode.Valid() {
-		initialMode = supervisor.ModeProxy
-	}
-	cfg := config.Default()
-	if a.sup != nil {
-		cfg = a.sup.Config()
-	}
-	out := AutostartState{
-		Supported:         autostartSupported(),
-		AutoProtectOnBoot: a.autoProtectEnabled(),
-		InitialMode:       string(initialMode),
-		NeedsAdminOnBoot:  needsPrivHelper(supervisor.ModeRun, cfg),
-	}
-	if !out.Supported {
-		return out
-	}
-	st, err := autostartStatus()
-	if err != nil {
-		out.Notice = err.Error()
-		return out
-	}
-	out.Enabled = st.Enabled
-	out.BlockedByOS = st.BlockedByOS
-	out.Notice = st.Notice
-	return out
-}
-
-// SetAutostart enables or disables OS login-item registration. Unlike
-// SetConfig, this is allowed while protection is running because it never
-// mutates live proxy/DNS listeners.
-func (a *App) SetAutostart(enabled bool) (AutostartState, error) {
-	var err error
-	if enabled {
-		err = autostartEnable()
-	} else {
-		err = autostartDisable()
-	}
-	return a.GetAutostart(), err
-}
-
-// SetAutoProtectOnBoot controls whether an OS login autostart launch starts
-// hidden in the tray and immediately enables the strongest protection preset.
-func (a *App) SetAutoProtectOnBoot(enabled bool) (AutostartState, error) {
-	a.prefsMu.Lock()
-	v := enabled
-	a.prefs.AutoProtectOnBoot = &v
-	snapshot := a.prefs
-	a.prefsMu.Unlock()
-
-	if err := savePrefs(snapshot); err != nil {
-		return a.GetAutostart(), fmt.Errorf("시작 설정을 저장하지 못했어요: %v", err)
-	}
-	return a.GetAutostart(), nil
-}
-
-func (a *App) autoProtectEnabled() bool {
-	a.prefsMu.Lock()
-	defer a.prefsMu.Unlock()
-	return a.prefs.autoProtect()
-}
-
-// SystemProxySupported reports whether OS web-proxy automation is available on
-// this platform, so the frontend can hide or disable the auto-set toggle where
-// it can never take effect (unsupported OS, or Linux without a graphical session).
-func (a *App) SystemProxySupported() bool { return sysproxySupported() }
-
-// emitSysProxy sends a sysproxy:* event (a toast) to the frontend. No-op when the
-// runtime context is gone (e.g. mid-shutdown). During a boot autostart before the
-// UI has finished init, error/conflict messages are also parked in startupNotice
-// so they cannot be lost before the frontend subscribes.
-func (a *App) emitSysProxy(kind, msg string) {
-	if a.autostartLaunch && (kind == "error" || kind == "conflict") {
-		a.ctxMu.Lock()
-		if !a.uiReady {
-			if a.startupNotice == "" {
-				a.startupNotice = msg
-			} else if msg != "" && !strings.Contains(a.startupNotice, msg) {
-				a.startupNotice += "\n" + msg
-			}
-		}
-		a.ctxMu.Unlock()
-	}
-	if ctx := a.runtimeContext(); ctx != nil {
-		wailsEventsEmit(ctx, "sysproxy:"+kind, msg)
-	}
-}
-
-// GetConfig returns the current configuration for the UI.
-func (a *App) GetConfig() uiconfig.Config { return uiconfig.FromConfig(a.sup.Config()) }
-
-// SetConfig validates and stores config (rejected while running).
-func (a *App) SetConfig(u uiconfig.Config) (uiconfig.SetResult, error) {
-	c, warns, err := u.ToConfig()
-	if err != nil {
-		return uiconfig.SetResult{}, err
-	}
-	prevBypass := a.sup.Config().ProxyBypass
-	if err := a.sup.SetConfig(c); err != nil {
-		if errors.Is(err, supervisor.ErrAlreadyRunning) {
-			return uiconfig.SetResult{}, errors.New("실행 중에는 설정을 바꿀 수 없어요. 먼저 중지한 뒤 바꿔 주세요.")
-		}
-		return uiconfig.SetResult{}, err
-	}
-	// Write only on a change, so a plain settings save never touches the file.
-	if !slices.Equal(prevBypass, c.ProxyBypass) {
-		if err := saveBypass(c.ProxyBypass); err != nil {
-			warns = append(warns, "프록시 예외 사이트를 저장하지 못했어요. 다음 실행 때는 다시 입력해야 해요.")
-		}
-	}
-	return uiconfig.SetResult{Config: uiconfig.FromConfig(a.sup.Config()), Warnings: warns}, nil
-}
-
-// bypassFile is <UserConfigDir>/psdns/proxy-bypass.txt, one host per line. The
-// exception list is the only setting persisted across launches: re-entering it
-// every launch would defeat it, while persisting every setting would freeze
-// today's defaults (e.g. the DoH endpoint) into the user's file for good.
-func bypassFile() (string, error) {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "psdns", "proxy-bypass.txt"), nil
-}
-
-// loadBypass returns the saved exception list. A missing, unreadable or invalid
-// file (it is re-validated: the hosts go verbatim into OS settings) yields none.
-func loadBypass() []string {
-	p, err := bypassFile()
-	if err != nil {
-		return nil
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return nil
-	}
-	hosts, err := uiconfig.ParseBypass(string(b))
-	if err != nil {
-		log.Printf("gui: ignoring invalid %s: %v", p, err)
-		return nil
-	}
-	return hosts
-}
-
-// saveBypass persists hosts for the next launch; an empty list removes the file.
-func saveBypass(hosts []string) error {
-	p, err := bypassFile()
-	if err != nil {
-		return err
-	}
-	if len(hosts) == 0 {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(p, []byte(strings.Join(hosts, "\n")+"\n"), 0o600)
-}
-
-// CheckUpdate forces a fresh update check (the manual "업데이트 확인" button).
-func (a *App) CheckUpdate() (selfupdate.CheckResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), updateCheckTimeout)
-	defer cancel()
-	return a.updater.Check(ctx, true)
-}
-
-// ApplyUpdate downloads, verifies, and installs the newest release, emitting
-// "update:progress" events, then restarts the app.
-func (a *App) ApplyUpdate() error {
-	ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
-	defer cancel()
-	err := a.updater.Apply(ctx, func(stage selfupdate.Stage, pct float64) {
-		if ctx := a.runtimeContext(); ctx != nil {
-			wailsEventsEmit(ctx, "update:progress", map[string]any{
-				"stage": string(stage), "pct": pct,
-			})
-		}
-	})
-	if err != nil {
-		return err
-	}
-	go a.restart()
-	return nil
-}
-
-// relaunchArgs builds the post-update relaunch argv, stripping --autostart so
-// a user-initiated update always reopens visibly instead of hiding to the tray.
-func relaunchArgs(pid int, origArgs []string) []string {
-	return relaunch.Args(pid, autostart.StripLaunchFlag(origArgs))
-}
-
-// restart launches a fresh copy of the (now-updated) executable and quits. If
-// the relaunch cannot be started, it keeps this process alive and tells the UI
-// instead of quitting into nothing — the replaced binary is already on disk, so
-// the user can run it manually.
-func (a *App) restart() {
-	exe, err := os.Executable()
-	if err == nil {
-		cmd := exec.Command(exe, relaunchArgs(os.Getpid(), os.Args[1:])...)
-		cmd.Stdout, cmd.Stderr, cmd.Stdin = os.Stdout, os.Stderr, os.Stdin
-		err = cmd.Start()
-	}
-	if err != nil {
-		if ctx := a.runtimeContext(); ctx != nil {
-			wailsEventsEmit(ctx, "update:error",
-				"업데이트는 적용됐지만 자동 재시작에 실패했어요. 앱을 직접 다시 실행해 주세요.")
-		}
-		return
-	}
-	time.Sleep(restartDelay)
-	a.Quit()
 }
 
 // installSignalHandler arranges for a SIGINT/SIGTERM to restore the OS proxy and
@@ -1026,6 +415,12 @@ func (a *App) setRuntimeContext(ctx context.Context) {
 	a.ctxMu.Unlock()
 }
 
+func (a *App) clearRuntimeContext() {
+	a.ctxMu.Lock()
+	a.ctx = nil
+	a.ctxMu.Unlock()
+}
+
 func (a *App) runtimeContext() context.Context {
 	a.ctxMu.Lock()
 	defer a.ctxMu.Unlock()
@@ -1062,32 +457,4 @@ func (a *App) cancelAutoStart() {
 	if cancel != nil {
 		cancel()
 	}
-}
-
-func friendlyPrivErr(err error) error {
-	if errors.Is(err, privhelper.ErrAuthCanceled) {
-		return errors.New("관리자 권한 승인이 취소되었어요. 권한 없이 쓰려면 '프록시' 모드를 선택해 주세요.")
-	}
-	return fmt.Errorf("관리자 권한으로 로컬 DNS를 시작하지 못했어요: %v", err)
-}
-
-func friendlyStartErr(err error) error {
-	switch {
-	case errors.Is(err, supervisor.ErrAlreadyRunning):
-		return errors.New("이미 켜져 있어요.")
-	case errors.Is(err, supervisor.ErrInvalidMode):
-		return errors.New("알 수 없는 모드예요.")
-	default:
-		return err
-	}
-}
-
-// friendlyStopErr keeps the supervisor's internal wording out of the UI: a stray
-// Stop (double click, or a Start that already rolled itself back) would otherwise
-// surface the raw "supervisor: not running".
-func friendlyStopErr(err error) error {
-	if errors.Is(err, supervisor.ErrNotRunning) {
-		return errors.New("이미 꺼져 있어요.")
-	}
-	return err
 }

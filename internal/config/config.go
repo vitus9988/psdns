@@ -27,6 +27,16 @@ const (
 	FragTLSRecord FragStrategy = "tls-record"
 )
 
+// Valid reports whether f is one of the recognized fragmentation strategies.
+func (f FragStrategy) Valid() bool {
+	switch f {
+	case FragNone, FragSplit, FragTLSRecord:
+		return true
+	default:
+		return false
+	}
+}
+
 // MaxFragDelay caps the per-fragment delay. Real use is microseconds to a few
 // tens of milliseconds; a far larger value (e.g. "1h") is almost certainly a
 // mistake that would stall every connection, so callers reject it up front.

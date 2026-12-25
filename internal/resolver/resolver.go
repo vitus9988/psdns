@@ -268,6 +268,36 @@ type familyResult struct {
 	err     error
 }
 
+func (r *Resolver) queryFamily(ctx context.Context, fqdn string, qtype uint16) familyResult {
+	m := new(dns.Msg)
+	m.SetQuestion(fqdn, qtype)
+	m.RecursionDesired = true
+	m.SetEdns0(4096, false) // advertise a larger UDP buffer to the upstream
+	resp, err := r.doh.Exchange(ctx, m)
+	if err != nil {
+		return familyResult{qtype: qtype, err: err}
+	}
+	if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
+		return familyResult{qtype: qtype, err: fmt.Errorf("doh rcode %s", dns.RcodeToString[resp.Rcode])}
+	}
+	res := familyResult{qtype: qtype}
+	for _, rr := range resp.Answer {
+		switch v := rr.(type) {
+		case *dns.A:
+			res.ips = append(res.ips, v.A)
+		case *dns.AAAA:
+			res.ips = append(res.ips, v.AAAA)
+		default:
+			continue
+		}
+		if t := rr.Header().Ttl; !res.haveTTL || t < res.ttl {
+			res.ttl = t
+			res.haveTTL = true
+		}
+	}
+	return res
+}
+
 // lookup queries A and AAAA concurrently over DoH and merges the answers IPv4
 // first. It returns as soon as one family yields addresses, waiting only
 // resolutionDelay for the other, so a hung query for one family cannot hold up a
@@ -276,41 +306,11 @@ type familyResult struct {
 func (r *Resolver) lookup(ctx context.Context, host string) ([]net.IP, time.Duration, bool, error) {
 	fqdn := dns.Fqdn(host)
 
-	query := func(qtype uint16) familyResult {
-		m := new(dns.Msg)
-		m.SetQuestion(fqdn, qtype)
-		m.RecursionDesired = true
-		m.SetEdns0(4096, false) // advertise a larger UDP buffer to the upstream
-		resp, err := r.doh.Exchange(ctx, m)
-		if err != nil {
-			return familyResult{qtype: qtype, err: err}
-		}
-		if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
-			return familyResult{qtype: qtype, err: fmt.Errorf("doh rcode %s", dns.RcodeToString[resp.Rcode])}
-		}
-		res := familyResult{qtype: qtype}
-		for _, rr := range resp.Answer {
-			switch v := rr.(type) {
-			case *dns.A:
-				res.ips = append(res.ips, v.A)
-			case *dns.AAAA:
-				res.ips = append(res.ips, v.AAAA)
-			default:
-				continue
-			}
-			if t := rr.Header().Ttl; !res.haveTTL || t < res.ttl {
-				res.ttl = t
-				res.haveTTL = true
-			}
-		}
-		return res
-	}
-
 	// Buffered so a family that arrives after we have already returned can still
 	// deliver its result and its goroutine exit without leaking.
 	ch := make(chan familyResult, 2)
-	go func() { ch <- query(dns.TypeA) }()
-	go func() { ch <- query(dns.TypeAAAA) }()
+	go func() { ch <- r.queryFamily(ctx, fqdn, dns.TypeA) }()
+	go func() { ch <- r.queryFamily(ctx, fqdn, dns.TypeAAAA) }()
 
 	var (
 		v4, v6   []net.IP

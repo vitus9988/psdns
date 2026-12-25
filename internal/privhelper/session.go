@@ -65,6 +65,11 @@ func Start(ctx context.Context) (Session, error) {
 type launchFunc func(ctx context.Context, exePath, bootPath string) error
 type peerCheckFunc func(conn net.Conn) error
 
+type acceptResult struct {
+	conn net.Conn
+	err  error
+}
+
 func startWithLauncher(ctx context.Context, exePath string, launch launchFunc, verifyPeer peerCheckFunc) (Session, error) {
 	dir, err := createPrivateSocketDir()
 	if err != nil {
@@ -107,10 +112,6 @@ func startWithLauncher(ctx context.Context, exePath string, launch launchFunc, v
 		return nil, fmt.Errorf("privhelper: write bootstrap: %w", err)
 	}
 
-	type acceptResult struct {
-		conn net.Conn
-		err  error
-	}
 	accepted := make(chan acceptResult, 1)
 	go func() {
 		c, aerr := ln.Accept()
@@ -123,33 +124,9 @@ func startWithLauncher(ctx context.Context, exePath string, launch launchFunc, v
 		return nil, err
 	}
 
-	// Wait for the helper to connect back; close the listener immediately on
-	// arrival (or timeout) so only one connection can ever attach to this session.
-	timer := time.NewTimer(handshakeTimeout)
-	defer timer.Stop()
-
-	var conn net.Conn
-	select {
-	case res := <-accepted:
-		_ = ln.Close()
-		if res.err != nil {
-			return nil, fmt.Errorf("privhelper: accept helper: %w", res.err)
-		}
-		conn = res.conn
-	case <-timer.C:
-		_ = ln.Close()
-		res := <-accepted
-		if res.conn != nil {
-			_ = res.conn.Close()
-		}
-		return nil, errors.New("privhelper: timed out waiting for helper connection")
-	case <-ctx.Done():
-		_ = ln.Close()
-		res := <-accepted
-		if res.conn != nil {
-			_ = res.conn.Close()
-		}
-		return nil, ctx.Err()
+	conn, err := acceptHelperConn(ctx, ln, accepted)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := verifyPeer(conn); err != nil {
@@ -169,6 +146,34 @@ func startWithLauncher(ctx context.Context, exePath string, launch launchFunc, v
 		sc:   sc,
 		dir:  dir,
 	}, nil
+}
+
+// acceptHelperConn waits for the detached helper to connect back and closes ln
+// immediately on arrival, timeout, or cancellation so only one connection can
+// ever attach to this session.
+func acceptHelperConn(ctx context.Context, ln net.Listener, accepted <-chan acceptResult) (net.Conn, error) {
+	timer := time.NewTimer(handshakeTimeout)
+	defer timer.Stop()
+
+	var abortErr error
+	select {
+	case res := <-accepted:
+		_ = ln.Close()
+		if res.err != nil {
+			return nil, fmt.Errorf("privhelper: accept helper: %w", res.err)
+		}
+		return res.conn, nil
+	case <-timer.C:
+		abortErr = errors.New("privhelper: timed out waiting for helper connection")
+	case <-ctx.Done():
+		abortErr = ctx.Err()
+	}
+
+	_ = ln.Close()
+	if res := <-accepted; res.conn != nil {
+		_ = res.conn.Close()
+	}
+	return nil, abortErr
 }
 
 func authenticatePeer(conn net.Conn, sc *bufio.Scanner, wantToken string) error {

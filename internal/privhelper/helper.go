@@ -279,10 +279,7 @@ func (h *helperState) handleNetsetupRestore(raw json.RawMessage) rpcResponse {
 	if err := helperRestoreSysProxy(req.Backup); err != nil {
 		return rpcResponse{OK: false, Err: err.Error()}
 	}
-	h.mu.Lock()
-	h.proxyApplied = false
-	h.appliedBackup = nil
-	h.mu.Unlock()
+	h.clearProxyState()
 	return rpcResponse{OK: true}
 }
 
@@ -290,9 +287,13 @@ func (h *helperState) handleNetsetupDisable() rpcResponse {
 	if err := helperDisableSysProxy(); err != nil {
 		return rpcResponse{OK: false, Err: err.Error()}
 	}
+	h.clearProxyState()
+	return rpcResponse{OK: true}
+}
+
+func (h *helperState) clearProxyState() {
 	h.mu.Lock()
 	h.proxyApplied = false
 	h.appliedBackup = nil
 	h.mu.Unlock()
-	return rpcResponse{OK: true}
 }
