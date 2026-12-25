@@ -88,6 +88,20 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func (s darwinService) activeWeb() (DetectedProxy, bool) {
+	if s.WebEnabled && s.WebServer != "" && s.WebPort > 0 {
+		return DetectedProxy{Enabled: true, Host: s.WebServer, Port: s.WebPort}, true
+	}
+	return DetectedProxy{}, false
+}
+
+func (s darwinService) activeSecure() (DetectedProxy, bool) {
+	if s.SecureEnabled && s.SecureServer != "" && s.SecurePort > 0 {
+		return DetectedProxy{Enabled: true, Host: s.SecureServer, Port: s.SecurePort}, true
+	}
+	return DetectedProxy{}, false
+}
+
 // currentFromBackup pulls the active web proxy out of a captured Backup, so the
 // GUI can detect a conflicting local proxy before overwriting it. Only the field
 // matching the current OS is populated. The https/secure entry is preferred over
@@ -103,11 +117,11 @@ func currentFromBackup(b Backup) DetectedProxy {
 		}
 	case b.Darwin != nil:
 		for _, s := range b.Darwin.Services {
-			if s.SecureEnabled && s.SecureServer != "" && s.SecurePort > 0 {
-				return DetectedProxy{Enabled: true, Host: s.SecureServer, Port: s.SecurePort}
+			if p, ok := s.activeSecure(); ok {
+				return p
 			}
-			if s.WebEnabled && s.WebServer != "" && s.WebPort > 0 {
-				return DetectedProxy{Enabled: true, Host: s.WebServer, Port: s.WebPort}
+			if p, ok := s.activeWeb(); ok {
+				return p
 			}
 		}
 	case b.Linux != nil:
@@ -154,12 +168,10 @@ func stillApplied(cur Backup, applied string) bool {
 		return matchesApplied(currentFromBackup(cur), applied)
 	}
 	for _, s := range cur.Darwin.Services {
-		if s.SecureEnabled && s.SecureServer != "" && s.SecurePort > 0 &&
-			matchesApplied(DetectedProxy{Enabled: true, Host: s.SecureServer, Port: s.SecurePort}, applied) {
+		if p, ok := s.activeSecure(); ok && matchesApplied(p, applied) {
 			return true
 		}
-		if s.WebEnabled && s.WebServer != "" && s.WebPort > 0 &&
-			matchesApplied(DetectedProxy{Enabled: true, Host: s.WebServer, Port: s.WebPort}, applied) {
+		if p, ok := s.activeWeb(); ok && matchesApplied(p, applied) {
 			return true
 		}
 	}

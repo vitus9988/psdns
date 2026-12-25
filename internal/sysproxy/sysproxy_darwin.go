@@ -126,17 +126,17 @@ func restoreDarwinArgs(svc darwinService) [][]string {
 	// Require a valid port too: a captured Enabled state with port 0 (e.g. from
 	// malformed -getwebproxy output) would make -setwebproxy fail, so fall back
 	// to turning the proxy off rather than emitting a doomed command.
-	if svc.WebEnabled && svc.WebServer != "" && svc.WebPort > 0 {
+	if p, ok := svc.activeWeb(); ok {
 		cmds = append(cmds,
-			[]string{"-setwebproxy", svc.Name, svc.WebServer, strconv.Itoa(svc.WebPort)},
+			[]string{"-setwebproxy", svc.Name, p.Host, strconv.Itoa(p.Port)},
 			[]string{"-setwebproxystate", svc.Name, "on"},
 		)
 	} else {
 		cmds = append(cmds, []string{"-setwebproxystate", svc.Name, "off"})
 	}
-	if svc.SecureEnabled && svc.SecureServer != "" && svc.SecurePort > 0 {
+	if p, ok := svc.activeSecure(); ok {
 		cmds = append(cmds,
-			[]string{"-setsecurewebproxy", svc.Name, svc.SecureServer, strconv.Itoa(svc.SecurePort)},
+			[]string{"-setsecurewebproxy", svc.Name, p.Host, strconv.Itoa(p.Port)},
 			[]string{"-setsecurewebproxystate", svc.Name, "on"},
 		)
 	} else {

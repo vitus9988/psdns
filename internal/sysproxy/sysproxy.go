@@ -263,15 +263,9 @@ func DisableWithOps(ops Ops) error {
 // the conflict guard's stance; a legacy backup without AppliedProxy restores as
 // before. Returns whether a stale backup was actually recovered.
 func RecoverStale() (bool, error) {
-	b, ok, err := readBackup()
-	if err != nil {
+	b, ok, err := loadOwnBackup()
+	if err != nil || !ok {
 		return false, err
-	}
-	if !ok {
-		return false, nil
-	}
-	if b.OS != runtime.GOOS {
-		return false, deleteBackup()
 	}
 	if b.AppliedProxy != "" {
 		// Compare against the whole captured state, not just the one proxy
@@ -292,18 +286,25 @@ func RecoverStale() (bool, error) {
 // doRestore, then delete it. A backup written on a different OS (e.g. a synced
 // config dir) is discarded rather than applied.
 func restoreBackupWith(doRestore func(Backup) error) (bool, error) {
-	b, ok, err := readBackup()
-	if err != nil {
+	b, ok, err := loadOwnBackup()
+	if err != nil || !ok {
 		return false, err
-	}
-	if !ok {
-		return false, nil
-	}
-	if b.OS != runtime.GOOS {
-		return false, deleteBackup()
 	}
 	if err := doRestore(b); err != nil {
 		return false, err
 	}
 	return true, deleteBackup()
+}
+
+// loadOwnBackup loads the persisted backup when it belongs to this OS; a
+// foreign-OS backup is discarded and reported as absent.
+func loadOwnBackup() (Backup, bool, error) {
+	b, ok, err := readBackup()
+	if err != nil || !ok {
+		return Backup{}, false, err
+	}
+	if b.OS != runtime.GOOS {
+		return Backup{}, false, deleteBackup()
+	}
+	return b, true, nil
 }

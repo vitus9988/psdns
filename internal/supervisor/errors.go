@@ -42,7 +42,7 @@ func classifyBindErr(kind, addr string, err error) string {
 func classifyBindErrWith(kind, addr string, err error, owner func(network, addr string) string) string {
 	switch {
 	case isAccessDenied(err):
-		if lowPortsNeedAdmin && isPrivilegedPort(addr) {
+		if lowPortsNeedAdmin && IsPrivilegedPort(addr) {
 			return fmt.Sprintf("%s(%s) 주소를 열 권한이 없어요. 53번처럼 낮은 포트는 관리자 권한이 필요해요 — 5353같이 1024 이상 포트로 바꾸거나 관리자 권한으로 실행해 주세요.", addr, kind)
 		}
 		if who := owner(bindNetwork(err), addr); who != "" {
@@ -87,9 +87,9 @@ func bindNetwork(err error) string {
 	return ""
 }
 
-// isPrivilegedPort reports whether addr's port is in the privileged range
+// IsPrivilegedPort reports whether addr's port is in the privileged range
 // (1–1023), which on Unix needs elevated rights to bind.
-func isPrivilegedPort(addr string) bool {
+func IsPrivilegedPort(addr string) bool {
 	_, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return false

@@ -83,11 +83,18 @@ func savePrefs(p userPrefs) error {
 		return err
 	}
 	data = append(data, '\n')
+	return writeFileAtomic(path, data, 0o600)
+}
+
+// writeFileAtomic creates parent directories (0700) and atomically replaces
+// path via a temp file in the same directory so a crash mid-write never leaves
+// a truncated config file on disk.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".prefs-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".psdns-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -102,7 +109,7 @@ func savePrefs(p userPrefs) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return err
 	}

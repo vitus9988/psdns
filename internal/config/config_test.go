@@ -56,6 +56,19 @@ func TestFragStrategyConstants(t *testing.T) {
 	}
 }
 
+func TestFragStrategyValid(t *testing.T) {
+	for _, s := range []config.FragStrategy{config.FragNone, config.FragSplit, config.FragTLSRecord} {
+		if !s.Valid() {
+			t.Errorf("FragStrategy(%q).Valid() = false, want true", s)
+		}
+	}
+	for _, s := range []config.FragStrategy{"", "bogus", "SPLIT"} {
+		if s.Valid() {
+			t.Errorf("FragStrategy(%q).Valid() = true, want false", s)
+		}
+	}
+}
+
 func TestValidateBootstrap(t *testing.T) {
 	valid := []string{
 		"",

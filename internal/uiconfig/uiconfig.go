@@ -92,32 +92,25 @@ func (u Config) ToConfig() (config.Config, []string, error) {
 	}
 	c.ProxyBypass = bypass
 
-	switch config.FragStrategy(u.Frag) {
-	case config.FragNone, config.FragSplit, config.FragTLSRecord:
-		c.Frag = config.FragStrategy(u.Frag)
-	case "":
-		// keep default
-	default:
-		return c, warns, fmt.Errorf("알 수 없는 분할 방식이에요: %q (none/split/tls-record 중 하나)", u.Frag)
+	if u.Frag != "" {
+		f := config.FragStrategy(u.Frag)
+		if !f.Valid() {
+			return c, warns, fmt.Errorf("알 수 없는 분할 방식이에요: %q (none/split/tls-record 중 하나)", u.Frag)
+		}
+		c.Frag = f
 	}
 
 	if u.FragDelay != "" {
-		d, err := time.ParseDuration(u.FragDelay)
+		d, err := parseBoundedDuration(u.FragDelay, "조각 사이 지연", "10ms", config.MaxFragDelay)
 		if err != nil {
-			return c, warns, fmt.Errorf("조각 사이 지연 형식이 올바르지 않아요: %q (예: 10ms)", u.FragDelay)
-		}
-		if d < 0 || d > config.MaxFragDelay {
-			return c, warns, fmt.Errorf("조각 사이 지연이 범위를 벗어났어요: %q (0 ~ %v)", u.FragDelay, config.MaxFragDelay)
+			return c, warns, err
 		}
 		c.FragDelay = d
 	}
 	if u.DoHHedgeDelay != "" {
-		d, err := time.ParseDuration(u.DoHHedgeDelay)
+		d, err := parseBoundedDuration(u.DoHHedgeDelay, "DoH 폴백 지연", "250ms", config.MaxDoHHedgeDelay)
 		if err != nil {
-			return c, warns, fmt.Errorf("DoH 폴백 지연 형식이 올바르지 않아요: %q (예: 250ms)", u.DoHHedgeDelay)
-		}
-		if d < 0 || d > config.MaxDoHHedgeDelay {
-			return c, warns, fmt.Errorf("DoH 폴백 지연이 범위를 벗어났어요: %q (0 ~ %v)", u.DoHHedgeDelay, config.MaxDoHHedgeDelay)
+			return c, warns, err
 		}
 		c.DoHHedgeDelay = d
 	}
@@ -154,6 +147,17 @@ func (u Config) ToConfig() (config.Config, []string, error) {
 	}
 
 	return c, warns, nil
+}
+
+func parseBoundedDuration(raw, label, example string, max time.Duration) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s 형식이 올바르지 않아요: %q (예: %s)", label, raw, example)
+	}
+	if d < 0 || d > max {
+		return 0, fmt.Errorf("%s이 범위를 벗어났어요: %q (0 ~ %v)", label, raw, max)
+	}
+	return d, nil
 }
 
 // ParseBypass turns the user's proxy-exception text into normalized host names.

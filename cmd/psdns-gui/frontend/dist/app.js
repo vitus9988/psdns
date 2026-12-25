@@ -60,6 +60,21 @@
 
   // ---- helpers ---------------------------------------------------------------
   const $ = (id) => document.getElementById(id);
+  const usesDNS = (m) => m === "resolve" || m === "run";
+  const usesProxy = (m) => m === "proxy" || m === "run";
+  const errMessage = (e) => String((e && e.message) || e);
+  const ADVANCED_FIELDS = [
+    ["fProxyBypass", "proxyBypass"],
+    ["fDoh", "dohUrl"],
+    ["fBootstrap", "dohBootstrap"],
+    ["fDohFallbacks", "dohFallbacks"],
+    ["fDohHedgeDelay", "dohHedgeDelay"],
+    ["fFragDelay", "fragDelay"],
+    ["fTimeout", "timeout"],
+    ["fHttp", "proxyListen"],
+    ["fSocks", "socksListen"],
+    ["fDns", "dnsListen"],
+  ];
   const hostOf = (addr) => {
     if (!addr) return addr;
     const i = addr.lastIndexOf(":");
@@ -271,8 +286,8 @@
     $("socksAddr").textContent = byKind.socks || ui.socksListen;
     $("dnsHintText").textContent = "컴퓨터의 DNS 서버를 " + hostOf(ui.dnsListen) + " 로 바꿔 주세요";
 
-    const proxyish = mode === "proxy" || mode === "run";
-    const dnsish = mode === "resolve" || mode === "run";
+    const proxyish = usesProxy(mode);
+    const dnsish = usesDNS(mode);
     proxyRow.hidden = !proxyish;
     socksRow.hidden = !proxyish;
     howto.hidden = !proxyish;
@@ -286,16 +301,9 @@
 
   function renderAdvanced() {
     if (!ui) return;
-    $("fProxyBypass").value = ui.proxyBypass || "";
-    $("fDoh").value = ui.dohUrl || "";
-    $("fBootstrap").value = ui.dohBootstrap || "";
-    $("fDohFallbacks").value = ui.dohFallbacks || "";
-    $("fDohHedgeDelay").value = ui.dohHedgeDelay || "";
-    $("fFragDelay").value = ui.fragDelay || "";
-    $("fTimeout").value = ui.timeout || "";
-    $("fHttp").value = ui.proxyListen || "";
-    $("fSocks").value = ui.socksListen || "";
-    $("fDns").value = ui.dnsListen || "";
+    for (const [id, key] of ADVANCED_FIELDS) {
+      $(id).value = ui[key] || "";
+    }
   }
 
   function setControlsEnabled(on) {
@@ -309,16 +317,9 @@
 
   // ---- config persistence ----------------------------------------------------
   function readAdvancedInto(c) {
-    c.proxyBypass = $("fProxyBypass").value.trim();
-    c.dohUrl = $("fDoh").value.trim();
-    c.dohBootstrap = $("fBootstrap").value.trim();
-    c.dohFallbacks = $("fDohFallbacks").value.trim();
-    c.dohHedgeDelay = $("fDohHedgeDelay").value.trim();
-    c.fragDelay = $("fFragDelay").value.trim();
-    c.timeout = $("fTimeout").value.trim();
-    c.proxyListen = $("fHttp").value.trim();
-    c.socksListen = $("fSocks").value.trim();
-    c.dnsListen = $("fDns").value.trim();
+    for (const [id, key] of ADVANCED_FIELDS) {
+      c[key] = $(id).value.trim();
+    }
   }
 
   async function persist() {
@@ -335,7 +336,7 @@
       }
       return true;
     } catch (e) {
-      showError(String(e.message || e));
+      showError(errMessage(e));
       return false;
     }
   }
@@ -349,7 +350,7 @@
       if (!running) {
         if (!(await persist())) { return; }
         clearSysProxyNotice(); // a fresh Start reports its own sysproxy outcome
-        $("heroTitle").textContent = (mode === "run" || mode === "resolve")
+        $("heroTitle").textContent = usesDNS(mode)
           ? "권한을 확인하고 켜는 중이에요…"
           : "켜는 중이에요…";
         lastState = await app.Start(mode);
@@ -363,7 +364,7 @@
       notifyFallback();
     } catch (e) {
       renderStatus();
-      showError(String(e.message || e));
+      showError(errMessage(e));
     } finally {
       btn.disabled = false;
     }
@@ -377,7 +378,7 @@
   // it automatically. Persistent, not a toast, because acting on it means leaving
   // the app to open OS network settings.
   function remindDnsRevert(stoppedMode) {
-    if (stoppedMode !== "resolve" && stoppedMode !== "run") return;
+    if (!usesDNS(stoppedMode)) return;
     showSysProxyNotice(
       "시스템 DNS 를 " + hostOf(ui && ui.dnsListen) + " 로 직접 바꿨다면 이제 원래대로" +
       "(자동 또는 통신사/공용 DNS) 되돌려 주세요. psdns 가 꺼진 상태로 두면 인터넷이 안 될 수 있어요."
@@ -428,7 +429,7 @@
         try { autostart = await app.GetAutostart(); } catch (_) { /* keep prior */ }
       }
       renderAutostart();
-      showSysProxyNotice(String(e.message || e), "자동 실행 안내");
+      showSysProxyNotice(errMessage(e), "자동 실행 안내");
     } finally {
       sw.disabled = false;
     }
@@ -443,7 +444,7 @@
       autostart = await app.SetAutoProtectOnBoot(next);
       renderAutostart();
     } catch (e) {
-      showSysProxyNotice(String(e.message || e), "자동 실행 안내");
+      showSysProxyNotice(errMessage(e), "자동 실행 안내");
     } finally {
       sw.disabled = false;
     }
@@ -511,7 +512,7 @@
       $("updateModalBody").textContent = "업데이트를 마쳤어요. 곧 다시 시작돼요.";
       $("updateProgress").style.width = "100%";
     } catch (e) {
-      $("updateModalBody").textContent = String(e.message || e);
+      $("updateModalBody").textContent = errMessage(e);
       $("updateProgress").style.width = "0%";
       const link = $("updateReleaseLink");
       if (latestUpdate && latestUpdate.releaseUrl) {
@@ -558,7 +559,7 @@
       // A banner would die with the window, so the DNS reminder has to be in the
       // confirmation itself.
       const warn = $("quitDnsWarn");
-      const dnsish = running && (mode === "resolve" || mode === "run");
+      const dnsish = running && usesDNS(mode);
       warn.textContent = dnsish
         ? "시스템 DNS 를 " + hostOf(ui && ui.dnsListen) + " 로 바꿔 두었다면, 종료 후 원래대로(자동) 되돌려 주세요. 그대로 두면 인터넷이 안 돼요."
         : "";
@@ -658,7 +659,7 @@
         } catch (e) { /* older backend: nothing parked */ }
       }
     } catch (e) {
-      showError("초기화에 실패했어요: " + String(e.message || e));
+      showError("초기화에 실패했어요: " + errMessage(e));
       ui = await mock.GetConfig();
     }
     render();

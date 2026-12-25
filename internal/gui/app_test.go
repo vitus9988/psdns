@@ -30,7 +30,7 @@ func TestRuntimeContextHelpers(t *testing.T) {
 	if got := a.runtimeContext(); got != ctx {
 		t.Fatal("runtimeContext did not return the stored context")
 	}
-	a.setRuntimeContext(nil)
+	a.clearRuntimeContext()
 	if got := a.runtimeContext(); got != nil {
 		t.Fatal("runtimeContext should return nil after clearing")
 	}

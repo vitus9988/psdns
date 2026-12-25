@@ -127,109 +127,101 @@ func (s *Supervisor) Start(mode Mode) error {
 	res := resolver.New(client)
 	res.Fallback = resolver.SystemLookup
 
-	// start records a fresh listener and runs its blocking serve loop in a
-	// goroutine, capturing the bind/serve error when it returns. Used for the DNS
-	// server, which binds a fixed system port (:53) and so does not fall back.
-	start := func(kind, addr string, serve func() error) {
-		l := &Listener{Kind: kind, Addr: addr, Up: true}
-		s.listeners[kind] = l
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			serr := serve() // blocks until Close/Shutdown or a bind failure
-			// Classify before taking mu: on Windows it queries the OS for the
-			// port's owner, which must not hold up Status/Stop.
-			var msg string
-			if serr != nil && !isClosed(serr) {
-				msg = classifyBindErr(kind, addr, serr)
-			}
-			s.mu.Lock()
-			l.Up = false
-			if msg != "" && !s.stopping {
-				l.Err = msg
-			}
-			s.mu.Unlock()
-		}()
-	}
-
-	// startProxy binds a TCP proxy with automatic port fallback, records the
-	// actual bound address, then serves it. Binding is synchronous so the result
-	// (an Up listener with its real address, or a friendly error) is settled
-	// before Start returns; only the accept loop runs in a goroutine.
-	startProxy := func(kind, addr string, p interface{ Serve(net.Listener) error }) {
-		l := &Listener{Kind: kind, Addr: addr}
-		s.listeners[kind] = l
-		ln, err := listenTCPFallback(addr)
-		if err != nil {
-			l.Err = classifyBindErr(kind, addr, err)
-			return
-		}
-		l.Addr = ln.Addr().String()
-		l.Up = true
-		l.Fallback = fellBack(addr, l.Addr)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			serr := p.Serve(ln)
-			var msg string
-			if serr != nil && !isClosed(serr) {
-				msg = classifyBindErr(kind, ln.Addr().String(), serr) // outside mu, as above
-			}
-			s.mu.Lock()
-			l.Up = false
-			if msg != "" && !s.stopping {
-				l.Err = msg
-			}
-			s.mu.Unlock()
-		}()
-	}
-
-	startDNS := func() {
-		if s.dnsBackend != nil {
-			l := &Listener{Kind: KindDNS, Addr: s.cfg.DNSListen}
-			s.listeners[KindDNS] = l
-			timeout := s.cfg.Timeout
-			if timeout <= 0 {
-				timeout = 10 * time.Second
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			addr, derr := s.dnsBackend.StartDNS(ctx, s.cfg)
-			cancel()
-			if derr != nil {
-				l.Err = classifyBindErr(KindDNS, s.cfg.DNSListen, derr)
-				return
-			}
-			if addr != "" {
-				l.Addr = addr
-			}
-			l.Up = true
-			s.dnsActive = true
-			return
-		}
-		s.dns = dnssrv.New(client, s.cfg.DNSListen, s.cfg.Timeout)
-		start(KindDNS, s.cfg.DNSListen, s.dns.ListenAndServe)
-	}
-
 	switch mode {
 	case ModeProxy:
-		s.http = proxy.NewHTTP(res, s.cfg)
-		s.sock = proxy.NewSOCKS(res, s.cfg)
-		startProxy(KindHTTP, s.cfg.ProxyListen, s.http)
-		startProxy(KindSOCKS, s.cfg.SocksListen, s.sock)
+		s.startProxies(wg, res)
 	case ModeResolve:
-		startDNS()
+		s.startDNS(wg, client)
 	case ModeRun:
-		s.http = proxy.NewHTTP(res, s.cfg)
-		s.sock = proxy.NewSOCKS(res, s.cfg)
-		startDNS()
-		startProxy(KindHTTP, s.cfg.ProxyListen, s.http)
-		startProxy(KindSOCKS, s.cfg.SocksListen, s.sock)
+		s.startDNS(wg, client)
+		s.startProxies(wg, res)
 	}
 
 	s.mode = mode
 	s.running = true
 	s.started = time.Now()
 	return nil
+}
+
+// runListener runs serve in a goroutine tracked by wg and records any non-close
+// error on l. Must be called while s.mu is held.
+func (s *Supervisor) runListener(wg *sync.WaitGroup, l *Listener, serve func() error) {
+	kind, addr := l.Kind, l.Addr
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		serr := serve() // blocks until Close/Shutdown or a bind failure
+		// Classify before taking mu: on Windows it queries the OS for the
+		// port's owner, which must not hold up Status/Stop.
+		var msg string
+		if serr != nil && !isClosed(serr) {
+			msg = classifyBindErr(kind, addr, serr)
+		}
+		s.mu.Lock()
+		l.Up = false
+		if msg != "" && !s.stopping {
+			l.Err = msg
+		}
+		s.mu.Unlock()
+	}()
+}
+
+// startProxyListener binds a TCP proxy with automatic port fallback, records
+// the actual bound address, then serves it. Binding is synchronous so the
+// result (an Up listener with its real address, or a friendly error) is settled
+// before Start returns; only the accept loop runs in a goroutine.
+// Must be called while s.mu is held.
+func (s *Supervisor) startProxyListener(wg *sync.WaitGroup, kind, addr string, p interface{ Serve(net.Listener) error }) {
+	l := &Listener{Kind: kind, Addr: addr}
+	s.listeners[kind] = l
+	ln, err := listenTCPFallback(addr)
+	if err != nil {
+		l.Err = classifyBindErr(kind, addr, err)
+		return
+	}
+	l.Addr = ln.Addr().String()
+	l.Up = true
+	l.Fallback = fellBack(addr, l.Addr)
+	s.runListener(wg, l, func() error { return p.Serve(ln) })
+}
+
+// startProxies creates and starts both HTTP and SOCKS5 proxies.
+// Must be called while s.mu is held.
+func (s *Supervisor) startProxies(wg *sync.WaitGroup, res *resolver.Resolver) {
+	s.http = proxy.NewHTTP(res, s.cfg)
+	s.sock = proxy.NewSOCKS(res, s.cfg)
+	s.startProxyListener(wg, KindHTTP, s.cfg.ProxyListen, s.http)
+	s.startProxyListener(wg, KindSOCKS, s.cfg.SocksListen, s.sock)
+}
+
+// startDNS starts either the injected remote DNSBackend (e.g. macOS privhelper)
+// or an in-process dnssrv.Server. Must be called while s.mu is held.
+func (s *Supervisor) startDNS(wg *sync.WaitGroup, client doh.Exchanger) {
+	if s.dnsBackend != nil {
+		l := &Listener{Kind: KindDNS, Addr: s.cfg.DNSListen}
+		s.listeners[KindDNS] = l
+		timeout := s.cfg.Timeout
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		addr, derr := s.dnsBackend.StartDNS(ctx, s.cfg)
+		cancel()
+		if derr != nil {
+			l.Err = classifyBindErr(KindDNS, s.cfg.DNSListen, derr)
+			return
+		}
+		if addr != "" {
+			l.Addr = addr
+		}
+		l.Up = true
+		s.dnsActive = true
+		return
+	}
+	s.dns = dnssrv.New(client, s.cfg.DNSListen, s.cfg.Timeout)
+	l := &Listener{Kind: KindDNS, Addr: s.cfg.DNSListen, Up: true}
+	s.listeners[KindDNS] = l
+	s.runListener(wg, l, s.dns.ListenAndServe)
 }
 
 // Stop tears down all running servers and does not return until their serve

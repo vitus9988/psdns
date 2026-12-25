@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"log"
 	"net"
@@ -64,9 +63,7 @@ func (p *HTTPProxy) handle(client net.Conn) {
 func (p *HTTPProxy) handleConnect(client net.Conn, br *bufio.Reader, req *http.Request) {
 	host, port := splitHostPortDefault(req.Host, "443")
 
-	ctx, cancel := context.WithTimeout(context.Background(), p.cfg.Timeout)
-	upstream, err := dialUpstream(ctx, p.res, host, port, p.cfg.Timeout)
-	cancel()
+	upstream, err := dialUpstreamTimeout(p.res, host, port, p.cfg.Timeout)
 	if err != nil {
 		log.Printf("http-proxy: dial %s failed: %v", req.Host, err)
 		_, _ = fmt.Fprint(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -82,11 +79,7 @@ func (p *HTTPProxy) handleConnect(client net.Conn, br *bufio.Reader, req *http.R
 
 	// br may already hold ClientHello bytes the client pipelined after CONNECT,
 	// so the client→upstream direction must read from br, not the raw conn.
-	redial := func() (net.Conn, error) {
-		rctx, rcancel := context.WithTimeout(context.Background(), p.cfg.Timeout)
-		defer rcancel()
-		return dialUpstream(rctx, p.res, host, port, p.cfg.Timeout)
-	}
+	redial := upstreamRedialer(p.res, host, port, p.cfg.Timeout)
 	relayWithFallback(br, client, upstream, host, p.cfg, p.fragCache, redial)
 }
 
@@ -115,22 +108,14 @@ func (p *HTTPProxy) handlePlain(client net.Conn, br *bufio.Reader, req *http.Req
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), p.cfg.Timeout)
-		upstream, derr := dialUpstream(ctx, p.res, host, port, p.cfg.Timeout)
-		cancel()
+		upstream, derr := dialUpstreamTimeout(p.res, host, port, p.cfg.Timeout)
 		if derr != nil {
 			log.Printf("http-proxy: dial %s failed: %v", req.Host, derr)
 			_, _ = fmt.Fprint(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 			return
 		}
 
-		// Rewrite the proxy-form request to origin form and drop hop-by-hop proxy
-		// headers before forwarding upstream.
-		req.RequestURI = ""
-		req.URL.Scheme = ""
-		req.URL.Host = ""
-		req.Header.Del("Proxy-Connection")
-		req.Header.Del("Proxy-Authorization")
+		rewriteProxyRequest(req)
 
 		// A protocol upgrade (e.g. a plain ws:// WebSocket) stops being
 		// request/response after this exchange: forward the request, then splice
@@ -149,55 +134,68 @@ func (p *HTTPProxy) handlePlain(client net.Conn, br *bufio.Reader, req *http.Req
 			return
 		}
 
-		// Bound the response-header read so a connected but silent origin cannot
-		// hang the handler indefinitely (cleared before copying the body so a
-		// slow or streaming response is not truncated). The request write is only
-		// deadline-bounded when there is no body to send — a small, buffered
-		// header exchange. A request that carries a body (an upload) must not be
-		// bounded by the fixed timeout, or req.Write, which streams the body
-		// inline, would abort a legitimately large or slow upload partway through.
-		if req.ContentLength == 0 {
-			_ = upstream.SetWriteDeadline(time.Now().Add(p.cfg.Timeout))
-		}
-		werr := req.Write(upstream)
-		_ = upstream.SetWriteDeadline(time.Time{})
-		if werr != nil {
-			_ = upstream.Close()
-			return
-		}
-
-		upReader := bufio.NewReader(upstream)
-		var resp *http.Response
-		for {
-			_ = upstream.SetReadDeadline(time.Now().Add(p.cfg.Timeout))
-			var rerr error
-			resp, rerr = http.ReadResponse(upReader, req)
-			_ = upstream.SetReadDeadline(time.Time{})
-			if rerr != nil {
-				_ = upstream.Close()
-				return
-			}
-			werr = resp.Write(client)
-			_ = resp.Body.Close()
-			if werr != nil {
-				_ = upstream.Close()
-				return
-			}
-			// Forward interim 1xx responses (e.g. 100 Continue, 103 Early Hints)
-			// and keep reading the final response on the same upstream socket.
-			if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != http.StatusSwitchingProtocols {
-				continue
-			}
-			break
-		}
-		_ = upstream.Close()
-
-		// Continue only while both ends keep the connection alive.
-		if req.Close || resp.Close {
+		if !forwardPlainExchange(client, upstream, req, p.cfg.Timeout) {
 			return
 		}
 		req = nil
 	}
+}
+
+// rewriteProxyRequest converts a proxy-form HTTP request to origin form and
+// strips hop-by-hop proxy headers before forwarding upstream.
+func rewriteProxyRequest(req *http.Request) {
+	req.RequestURI = ""
+	req.URL.Scheme = ""
+	req.URL.Host = ""
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+}
+
+// forwardPlainExchange writes req to upstream, forwards any interim 1xx
+// responses plus the final response to client, closes upstream, and reports
+// whether the client connection should stay alive for another request.
+func forwardPlainExchange(client, upstream net.Conn, req *http.Request, timeout time.Duration) (keepAlive bool) {
+	defer func() { _ = upstream.Close() }()
+
+	// Bound the response-header read so a connected but silent origin cannot
+	// hang the handler indefinitely (cleared before copying the body so a
+	// slow or streaming response is not truncated). The request write is only
+	// deadline-bounded when there is no body to send — a small, buffered
+	// header exchange. A request that carries a body (an upload) must not be
+	// bounded by the fixed timeout, or req.Write, which streams the body
+	// inline, would abort a legitimately large or slow upload partway through.
+	if req.ContentLength == 0 {
+		_ = upstream.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	werr := req.Write(upstream)
+	_ = upstream.SetWriteDeadline(time.Time{})
+	if werr != nil {
+		return false
+	}
+
+	upReader := bufio.NewReader(upstream)
+	var resp *http.Response
+	for {
+		_ = upstream.SetReadDeadline(time.Now().Add(timeout))
+		var rerr error
+		resp, rerr = http.ReadResponse(upReader, req)
+		_ = upstream.SetReadDeadline(time.Time{})
+		if rerr != nil {
+			return false
+		}
+		werr = resp.Write(client)
+		_ = resp.Body.Close()
+		if werr != nil {
+			return false
+		}
+		// Forward interim 1xx responses (e.g. 100 Continue, 103 Early Hints)
+		// and keep reading the final response on the same upstream socket.
+		if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != http.StatusSwitchingProtocols {
+			continue
+		}
+		break
+	}
+	return !req.Close && !resp.Close
 }
 
 // isUpgradeRequest reports whether req asks to switch protocols (e.g. a plain
@@ -244,9 +242,6 @@ func splitHostPortDefault(hostport, defaultPort string) (host, port string) {
 		if net.ParseIP(unbracketed) != nil {
 			return unbracketed, defaultPort
 		}
-	}
-	if net.ParseIP(hostport) != nil {
-		return hostport, defaultPort
 	}
 	return hostport, defaultPort
 }
