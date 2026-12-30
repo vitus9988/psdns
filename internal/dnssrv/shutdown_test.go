@@ -33,7 +33,7 @@ func rebindable(t *testing.T, addr string) error {
 // bound inside the process forever, so the next start reported the port as in
 // use. Run with -race.
 func TestShutdownRacingListenAndServeReleasesPort(t *testing.T) {
-	addr := freeUDPPort(t)
+	addr := freeDualPort(t)
 	mock := newMockDoH(t, "198.51.100.42")
 	for i := 0; i < 50; i++ {
 		srv := dnssrv.New(mock, addr, time.Second)
@@ -57,7 +57,7 @@ func TestShutdownRacingListenAndServeReleasesPort(t *testing.T) {
 // call: ListenAndServe must give the sockets straight back and report a clean
 // close instead of serving on a server that was already stopped.
 func TestShutdownBeforeListenAndServe(t *testing.T) {
-	addr := freeUDPPort(t)
+	addr := freeDualPort(t)
 	srv := dnssrv.New(newMockDoH(t, "198.51.100.42"), addr, time.Second)
 	if err := srv.Shutdown(); err != nil {
 		t.Fatalf("Shutdown before serve: %v", err)
@@ -72,7 +72,7 @@ func TestShutdownBeforeListenAndServe(t *testing.T) {
 
 // TestShutdownIdempotent: a second Shutdown is a no-op returning nil.
 func TestShutdownIdempotent(t *testing.T) {
-	addr := freeUDPPort(t)
+	addr := freeDualPort(t)
 	srv := dnssrv.New(newMockDoH(t, "198.51.100.42"), addr, time.Second)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.ListenAndServe() }()

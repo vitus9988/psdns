@@ -109,6 +109,20 @@ body { min-height: 100vh; }
   display: block; width: 10px; height: 10px; border-radius: var(--r-full);
   background: var(--primary);
 }
+/* macOS TitleBarHiddenInset() overlays traffic lights over the top-left inset.
+   Reserve a dedicated draggable strip above the brand title so they never
+   collide, while keeping the sticky header solid as cards scroll beneath it. */
+html.is-macos .appbar {
+  height: auto;
+  padding-top: 38px;
+  padding-bottom: 10px;
+  --wails-draggable: drag;
+  user-select: none;
+  -webkit-user-select: none;
+}
+html.is-macos .appbar__dot {
+  --wails-draggable: no-drag;
+}
 
 .content {
   flex: 1;
