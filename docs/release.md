@@ -14,7 +14,7 @@ git push origin v1.0.0
 서명·포트·패키징 같은 산출물 전용 문제는 실제 릴리즈에서만 드러나므로, 정식 배포 전에 **프리릴리즈로 실물을 검증**합니다.
 
 1. 수정사항을 `test` 브랜치에 push → `ci.yml`(gofmt·vet·lint·테스트·커버리지·GUI 테스트)이 돕니다.
-2. 프리릴리즈 태그를 push → `release.yml`이 6개 아카이브를 **프리릴리즈**로 게시하고, 이어서 `verify` 잡이 3개 OS 러너에서 산출물을 내려받아 체크섬과 CLI 동작(버전 일치·프록시 스모크)을 **자동 검증**합니다. GUI 동작은 실제 Windows/macOS에서 받아 확인합니다.
+2. 프리릴리즈 태그를 push → `release.yml`이 6개 아카이브를 **프리릴리즈**로 게시하고, 이어서 `verify` 잡이 3개 OS 러너에서 산출물을 내려받아 체크섬, CLI 동작(버전 일치·프록시 스모크), 그리고 macOS `psdns.app` 번들·`codesign` 무결성을 **자동 검증**합니다. GUI 실행 동작은 실제 Windows/macOS에서 받아 확인합니다.
    ```sh
    git tag v1.0.0-rc.1 && git push origin v1.0.0-rc.1
    ```
