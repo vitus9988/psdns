@@ -11,12 +11,13 @@ internal/config     런타임 설정
 internal/doh        DoH 클라이언트 (RFC 8484)
 internal/resolver   host -> IP 해석 (TTL 캐시, DoH 실패 시 OS 폴백)
 internal/dnssrv     로컬 DNS 서버 (UDP/TCP -> DoH)
-internal/proxy      HTTP CONNECT + SOCKS5 프록시 + 릴레이
+internal/proxy      HTTP CONNECT + SOCKS5 프록시 + Happy Eyeballs 다이얼(`dial.go`) + 투명 완화 릴레이(`relay.go`·`fragcache.go`)
 internal/frag       ClientHello 파싱 및 분할 전략
 internal/supervisor 서버 start/stop 오케스트레이션 (GUI가 구동)
-internal/gui        Wails 바인딩 (App 메서드·트레이/닫기 동작, 프런트엔드가 호출)
+internal/gui        Wails 바인딩 (App·세션·설정·트레이·시스템 프록시·자동 실행·업데이트)
 internal/uiconfig   GUI 설정 DTO ↔ config 변환·검증
 internal/sysproxy   시스템 웹 프록시 자동 설정/복원 (GUI 전용, OS별)
+internal/privhelper macOS `둘 다` 모드용 세션 범위 권한 헬퍼 (`:53` DNS·`networksetup`, GUI 전용)
 internal/autostart  OS 로그인 자동 실행 등록/조회/경로 동기화 (GUI 전용, OS별)
 internal/selfupdate GitHub Releases 자동 업데이트 (확인·검증·교체)
 internal/relaunch   GUI 업데이트 후 재실행 핸드오프
@@ -52,6 +53,7 @@ flowchart TD
         SUP["internal/supervisor<br/>start/stop 오케스트레이션"]
         UICONF["internal/uiconfig<br/>UI DTO ↔ config"]
         SYSPROXY["internal/sysproxy<br/>OS 웹 프록시 설정/복원"]
+        PRIVHELP["internal/privhelper<br/>macOS 세션 권한 헬퍼 (:53·networksetup)"]
         AUTOSTART["internal/autostart<br/>OS 로그인 자동 실행"]
         RELAUNCH["internal/relaunch<br/>업데이트 후 재실행"]
     end
@@ -62,15 +64,20 @@ flowchart TD
     CLI --> DOH
     CLI --> SELFUP
     GUIBIN --> GUI
+    GUIBIN --> PRIVHELP
     GUIBIN --> AUTOSTART
     GUIBIN --> RELAUNCH
     GUIBIN --> SELFUP
     GUI --> SUP
     GUI --> UICONF
     GUI --> SYSPROXY
+    GUI --> PRIVHELP
     GUI --> AUTOSTART
     GUI --> SELFUP
     GUI --> RELAUNCH
+    PRIVHELP --> DNSSRV
+    PRIVHELP --> DOH
+    PRIVHELP --> SYSPROXY
     SUP --> DNSSRV
     SUP --> PROXY
     SUP --> RESOLVER
@@ -85,7 +92,7 @@ flowchart TD
     UICONF --> DOH
 ```
 
-`internal/config` 는 CLI·`gui`·`supervisor` 도 import 하지만 화살표는 생략했다.
+`internal/config` 는 CLI·`gui`·`privhelper`·`supervisor` 도 import 하지만 화살표는 생략했다.
 
 ## 흐름 (a): 브라우저 HTTPS → HTTP CONNECT 프록시 (DNS + SNI 동시 우회)
 
@@ -107,12 +114,15 @@ sequenceDiagram
         Note over R: SystemLookup — OS resolver 로 재조회 (캐시 안 함)
     end
     R-->>H: IPs
-    H->>U: TCP dial (TCP_NODELAY 활성)
+    H->>U: Happy Eyeballs 병렬 TCP dial (proxy/dial.go, 전패 시 OS 폴백 1회)
     H-->>B: 200 Connection Established
     B->>H: TLS ClientHello (첫 레코드)
-    Note over H: relay: readFirstRecord →<br/>frag.WriteFirst(split/tls-record)
+    Note over H: relayWithFallback (proxy/relay.go · fragcache.go):<br/>readFirstRecord → frag.WriteFirst(split/tls-record)
     H->>U: 세그먼트 1 (SNI 앞부분)
     H->>U: 세그먼트 2 (SNI 뒷부분)
+    opt 정상 서버/WAF가 분할 거부 (0바이트 절단·Fatal Alert)
+        Note over H: redial 후 완화 재시도 (tls-record → split → none)<br/>ServerHello(0x16) 수신 시에만 호스트 캐시
+    end
     Note over U: 경로상 DPI 가 평문 SNI 파싱 실패
     U-->>B: 이후 양방향 io.Copy (verbatim)
 ```

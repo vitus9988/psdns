@@ -4,7 +4,7 @@
 
 ## 현재 방식과 한계
 
-SNI 우회는 로컬 프록시(`internal/proxy`의 `relay()`)가 브라우저의 첫 TLS 레코드를 떼어내 `frag.WriteFirst()` 로 **2-way 단순 분할**(TCP 세그먼트 또는 TLS 레코드)하는 것이다. DNS 우회는 DoH(기본 `1.1.1.1` IP 리터럴, `-doh-fallbacks` 로 hedged 폴백)로 직접 해석하고, DoH 가 주소를 주지 못하는 이름만 OS resolver 로 폴백한다.
+SNI 우회는 로컬 프록시(`internal/proxy/relay.go`의 `relay()`·`relayWithFallback()`)가 브라우저의 첫 TLS 레코드를 떼어내 `frag.WriteFirst()` 로 **2-way 단순 분할**(TCP 세그먼트 또는 TLS 레코드)하는 것이다. DNS 우회는 DoH(기본 `1.1.1.1` IP 리터럴, `-doh-fallbacks` 로 hedged 폴백)로 직접 해석하고, DoH 가 주소를 주지 못하는 이름만 OS resolver 로 폴백한다.
 
 DPI 가 분할된 세그먼트를 **재조립(reassembly)** 한 뒤 SNI 를 검사하거나, DoH IP/엔드포인트 자체를 차단하기 시작하면 효과가 약해질 수 있다. 아래는 그 시나리오별 대응이다.
 
@@ -65,7 +65,7 @@ DNS 우회가 무력화되는 1차 시나리오(통신사가 DoH IP·엔드포�
 
 - **C-1. 평문 HTTP(80) Host 헤더 분할:** 평문 포워딩(`internal/proxy/http.go` 의 `handlePlain`)은 이미 있으므로, 남은 일은 Host 헤더 값을 분할하거나 대소문자/공백을 변형하는 것뿐이다. 순수 문자열 조작이라 제약을 통과하지만 트래픽이 HTTPS 위주라 실효가 낮다 → 도입하더라도 "Host 값 분할"만 하는 최소형을 권장.
 - **C-2. SOCKS5 UDP ASSOCIATE:** raw socket 은 아니지만, psdns 의 우회 코어인 ClientHello 분할은 TCP 세그먼테이션 개념이라 QUIC/UDP 로 그대로 옮겨가지 않는다(QUIC Initial 은 암호화되어 SNI 분할 방식이 다르다). UDP relay 의 신규 표면(소켓 수명·NAT 매핑)만 늘고 우회 효과는 없다 → 권장 안 함.
-- **D. 적응형 전략 자동선택** (`--auto` 류): 핸드셰이크 직후 RST·조기 종료·타임아웃을 감지해 다음 연결에서 다른 분할 전략으로 자동 전환하고 호스트별로 학습한다. 순수 소켓 관찰이라 제약은 충족하나, "무엇을 차단으로 볼지"의 휴리스틱과 per-host 상태로 표면이 크다 → **A 가 안정화된 뒤의 후속 연구 과제**로 둔다.
+- **D. 적응형 전략 자동선택** (`--auto` 류): 핸드셰이크 직후 RST·조기 종료·타임아웃을 감지해 다음 연결에서 다른 분할 전략으로 자동 전환하고 호스트별로 학습한다. 순수 소켓 관찰이라 제약은 충족한다. 이 중 **정상 사이트 호환성 보호용 단방향 완화 재시도**(`tls-record → split → none`, 실제 `ServerHello` 수신 시에만 `fragcache.go` 캐시)는 이미 구현되어 있으며, 반대로 차단 돌파를 위한 **상향 전략 자동 탐색**(`--auto`)은 "무엇을 차단으로 볼지"의 휴리스틱과 표면이 크므로 **A 가 안정화된 뒤의 후속 연구 과제**로 둔다.
 
 ## 5. 배제 — 제안하지 않는다 (위반 제약 명시)
 

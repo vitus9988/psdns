@@ -13,19 +13,56 @@ import (
 	"github.com/vitus9988/psdns/internal/doh"
 )
 
-// freeUDPPort returns a loopback UDP address whose port is currently free. There
-// is an unavoidable bind race between releasing it here and the server binding
-// it, but on loopback in CI this is reliable; the server starts immediately and
-// the test polls before querying.
-func freeUDPPort(t *testing.T) string {
+// freeDualPort returns a loopback address whose port is verified bindable on
+// both UDP and TCP. Windows (Hyper-V/WinNAT) maintains separate excluded
+// ephemeral port ranges for UDP and TCP, so probing only one protocol can pick
+// a port that fails WSAEACCES on the other.
+func freeDualPort(t *testing.T) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("ListenPacket: %v", err)
+	var lastErr error
+	for i := 0; i < 32; i++ {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket: %v", err)
+		}
+		addr := pc.LocalAddr().String()
+		ln, err := net.Listen("tcp", addr)
+		_ = pc.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		_ = ln.Close()
+		return addr
 	}
-	addr := pc.LocalAddr().String()
-	_ = pc.Close()
-	return addr
+	t.Fatalf("could not find a port bindable on both UDP and TCP: %v", lastErr)
+	return ""
+}
+
+// occupyTCPWithFreeUDP binds an ephemeral TCP listener whose port is also
+// verified bindable on UDP, then leaves only TCP occupied. Skipping UDP-blocked
+// ports avoids Windows Hyper-V/WinNAT excluded UDP range flakes (WSAEACCES) so
+// tests deterministically reach the TCP bind failure path.
+func occupyTCPWithFreeUDP(t *testing.T) (net.Listener, string) {
+	t.Helper()
+	var lastErr error
+	for i := 0; i < 32; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tcp: %v", err)
+		}
+		addr := ln.Addr().String()
+		pc, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			lastErr = err
+			_ = ln.Close()
+			continue
+		}
+		_ = pc.Close()
+		return ln, addr
+	}
+	t.Fatalf("could not find an occupied TCP port with free UDP: %v", lastErr)
+	return nil, ""
 }
 
 // newMockDoH stands up an httptest DoH server that answers every A query with
@@ -64,7 +101,7 @@ func newMockDoH(t *testing.T, answerIP string) *doh.Client {
 func TestServerRoundTrip(t *testing.T) {
 	const want = "198.51.100.42"
 
-	addr := freeUDPPort(t)
+	addr := freeDualPort(t)
 	srv := dnssrv.New(newMockDoH(t, want), addr, 5*time.Second)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.ListenAndServe() }()
@@ -112,12 +149,8 @@ func TestServerRoundTrip(t *testing.T) {
 // it orphaned. We occupy a TCP port, point the server at it, and confirm
 // ListenAndServe returns the bind error and the UDP port is free afterwards.
 func TestListenAndServeReleasesUDPOnTCPBindError(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
-	}
+	ln, addr := occupyTCPWithFreeUDP(t)
 	defer func() { _ = ln.Close() }()
-	addr := ln.Addr().String()
 
 	dohClient, err := doh.New("https://1.1.1.1/dns-query", "", time.Second)
 	if err != nil {

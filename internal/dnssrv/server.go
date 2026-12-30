@@ -109,17 +109,38 @@ func (s *Server) bind() (string, error) {
 		return "", net.ErrClosed
 	}
 
-	pc, err := net.ListenPacket("udp", s.addr)
-	if err != nil {
-		return "", err
+	_, reqPort, splitErr := net.SplitHostPort(s.addr)
+	ephemeral := splitErr == nil && reqPort == "0"
+	attempts := 1
+	if ephemeral {
+		// On Windows (Hyper-V/WinNAT), UDP and TCP have separate excluded
+		// ephemeral port ranges, so a port picked for UDP :0 can fail TCP bind
+		// with WSAEACCES (or collide with an active TCP listener). Retry when
+		// the caller explicitly requested an ephemeral port.
+		attempts = 16
 	}
-	tcpAddr := s.addr
-	if _, port, splitErr := net.SplitHostPort(s.addr); splitErr == nil && port == "0" {
-		tcpAddr = pc.LocalAddr().String()
-	}
-	ln, err := net.Listen("tcp", tcpAddr)
-	if err != nil {
+	var (
+		pc  net.PacketConn
+		ln  net.Listener
+		err error
+	)
+	for i := 0; i < attempts; i++ {
+		pc, err = net.ListenPacket("udp", s.addr)
+		if err != nil {
+			return "", err
+		}
+		tcpAddr := s.addr
+		if ephemeral {
+			tcpAddr = pc.LocalAddr().String()
+		}
+		ln, err = net.Listen("tcp", tcpAddr)
+		if err == nil {
+			break
+		}
 		_ = pc.Close()
+		pc = nil
+	}
+	if err != nil {
 		return "", err
 	}
 	s.mu.Lock()

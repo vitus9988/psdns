@@ -49,6 +49,21 @@
   const app = realApp() || mock;
   const rt = window.runtime || null;
 
+  // macOS uses TitleBarHiddenInset() (traffic lights inset over the webview).
+  // Tag the document root synchronously so CSS reserves top drag-bar clearance
+  // above the appbar without affecting Windows/Linux or browser previews.
+  if (realApp()) {
+    if (/Mac/i.test((navigator.platform || "") + " " + (navigator.userAgent || ""))) {
+      document.documentElement.classList.add("is-macos");
+    } else if (rt && rt.Environment) {
+      rt.Environment().then((env) => {
+        if (env && env.platform === "darwin") {
+          document.documentElement.classList.add("is-macos");
+        }
+      }).catch(() => {});
+    }
+  }
+
   // ---- state -----------------------------------------------------------------
   let ui = null;            // current UIConfig (editable while stopped)
   let mode = "proxy";       // selected run mode
